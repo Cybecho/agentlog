@@ -5,321 +5,469 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>AgentLog</title>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Alata&amp;family=Instrument+Sans:wght@400;500;600;700&amp;family=Spline+Sans+Mono:wght@400;500;600&amp;family=Material+Symbols+Outlined&amp;display=swap">
-  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Alata&amp;family=Instrument+Sans:wght@400;500;600;700&amp;family=Spline+Sans+Mono:wght@400;500;600&amp;display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined&amp;display=block">
+  <link rel="stylesheet" href="/app.css">
   <script>
     // Apply saved theme before first paint to avoid flashing.
     (function () {
       try {
         var t = localStorage.getItem('agentlog.theme');
-        if (!t) t = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-        document.documentElement.setAttribute('data-theme', t);
+        if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
       } catch (e) {}
     })();
   </script>
 </head>
 <body>
   <a class="skip-link" href="#main">본문으로 건너뛰기</a>
-  <button id="mobile-menu" class="mobile-menu btn" type="button" aria-label="메뉴 열기">☰ AgentLog</button>
-  <header class="topbar" id="sidebar">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">◆</span>
-      <span class="brand-name">AgentLog</span><button id="sidebar-collapse" class="btn" type="button" aria-label="사이드바 접기">‹</button>
-    </div>
-    <nav class="tabs" role="tablist" aria-label="주 메뉴">
-      <button class="tab" role="tab" data-tab="dashboard" aria-selected="true">대시보드</button>
-      <button class="tab" role="tab" data-tab="calendar" aria-selected="false">캘린더</button>
-      <button class="tab" role="tab" data-tab="journal" aria-selected="false">일간 일지</button>
-      <button class="tab" role="tab" data-tab="analytics" aria-selected="false">통계 / BI &amp; LOG</button>
-      <button class="tab" role="tab" data-tab="devices" aria-selected="false">페어링·기기</button>
-      <button class="tab" role="tab" data-tab="settings" aria-selected="false">설정</button>
-    </nav>
-    <div class="topbar-actions">
-      <button class="btn btn-sm" data-action="open-export" type="button" title="CSV / Excel 일괄 추출">데이터 추출</button>
-      <button id="theme-toggle" class="icon-btn" type="button" aria-label="다크/라이트 전환" title="다크/라이트 전환">◐</button>
-      <button id="logout-btn" class="btn btn-ghost btn-sm" type="button" hidden>로그아웃</button>
-    </div>
-  </header>
 
-  <main id="main" tabindex="-1">
-    <!-- 대시보드 -->
-    <section id="view-dashboard" class="view" role="tabpanel" aria-label="대시보드">
-      <div class="view-head">
-        <h1>대시보드</h1>
-        <button class="btn btn-ghost btn-sm" data-action="refresh-dashboard" type="button">새로고침</button>
+  <div class="app">
+    <header class="mobile-header">
+      <div class="row gap-sm">
+        <button id="mobile-menu" class="icon-btn" type="button" aria-label="메뉴 열기" aria-expanded="false" aria-controls="sidebar"><span class="icon" aria-hidden="true">menu</span></button>
+        <span class="mobile-brand">AgentLog</span>
       </div>
-      <div id="status-bar" class="status-bar" aria-live="polite"></div>
-      <div id="collector-grid" class="card-grid"></div>
-    </section>
+      <button id="mobile-theme-btn" class="icon-btn" type="button" aria-label="테마 전환"><span class="icon theme-icon" aria-hidden="true">light_mode</span></button>
+    </header>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
 
-    <!-- 캘린더 -->
-    <section id="view-calendar" class="view" role="tabpanel" aria-label="캘린더" hidden>
-      <div class="view-head">
-        <h1>캘린더</h1>
-        <div class="btn-row"><button class="btn cal-view" data-view="month" type="button">월간</button><button class="btn cal-view" data-view="week" type="button">주간</button><button class="btn cal-view" data-view="day" type="button">일간</button></div>
-        <div class="btn-row">
-          <button class="btn btn-sm" data-action="open-export-cal" type="button">추출 (CSV/Excel)</button>
-          <button class="btn btn-ghost btn-sm" data-action="refresh-calendar" type="button">새로고침</button>
-        </div>
-      </div>
-      <div class="calendar-nav btn-row"><button id="cal-prev" class="btn" type="button">‹</button><button id="cal-today" class="btn" type="button">오늘</button><button id="cal-next" class="btn" type="button">›</button><strong id="cal-mode"></strong></div>
-      <div id="month-summary"></div>
-      <div id="cal-history" class="history-bar" hidden></div>
-      <form id="cal-filters" class="filter-bar" onsubmit="return false">
-        <label>기기
-          <select id="cal-collector"><option value="">전체</option></select>
-        </label>
-        <label>에이전트
-          <select id="cal-agent"><option value="">전체</option></select>
-        </label>
-        <label>프로젝트
-          <input id="cal-project" type="text" placeholder="프로젝트명" autocomplete="off">
-        </label>
-        <label class="slider-label">idle gap <output id="cal-gap-out">15분</output>
-          <input id="cal-gap" type="range" min="5" max="60" step="5" value="15">
-        </label>
-      </form>
-      <div class="cal-layout">
-        <div class="cal-main">
-          <div id="calendar"></div>
-          <div id="timeline-fallback" class="timeline" hidden></div>
-        </div>
-        <aside class="cal-side">
-          <div class="panel">
-            <h2>에이전트별 토큰</h2>
-            <div id="cal-token-summary"></div>
+    <aside id="sidebar" class="sidebar">
+      <div class="side-group">
+        <div class="brand">
+          <div class="row gap-sm">
+            <span class="brand-mark"><span class="icon" aria-hidden="true">terminal</span></span>
+            <span class="brand-name">AgentLog</span>
           </div>
-          <div class="panel">
-            <h2>특이사항</h2>
-            <ul id="cal-anomalies" class="anomaly-list"></ul>
+          <span id="brand-version" class="badge-mono" hidden></span>
+        </div>
+
+        <nav class="nav" aria-label="주 메뉴">
+          <a class="nav-item" href="/calendar" data-tab="calendar"><span class="icon" aria-hidden="true">calendar_month</span><span>캘린더</span></a>
+          <a class="nav-item" href="/journal" data-tab="journal"><span class="icon" aria-hidden="true">menu_book</span><span>일간 일지</span></a>
+          <a class="nav-item" href="/analytics" data-tab="analytics"><span class="icon" aria-hidden="true">monitoring</span><span>통계 / BI &amp; LOG</span></a>
+          <a class="nav-item" href="/devices" data-tab="devices"><span class="icon" aria-hidden="true">dns</span><span>기기 및 페어링</span><span id="nav-fleet-count" class="nav-count"></span></a>
+          <a class="nav-item" href="/settings" data-tab="settings"><span class="icon" aria-hidden="true">settings</span><span>설정</span></a>
+        </nav>
+
+        <div class="side-section">
+          <div class="mini-head">
+            <span id="mini-month" class="mini-month"></span>
+            <span class="row gap-xs">
+              <span class="mono muted">이동</span>
+              <button id="mini-prev" class="mini-nav" type="button" aria-label="미니 캘린더 이전 달"><span class="icon" aria-hidden="true">chevron_left</span></button>
+              <button id="mini-next" class="mini-nav" type="button" aria-label="미니 캘린더 다음 달"><span class="icon" aria-hidden="true">chevron_right</span></button>
+            </span>
           </div>
-        </aside>
-      </div>
-    </section>
+          <div class="mini-grid mini-weekdays" aria-hidden="true"><span>일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span>토</span></div>
+          <div id="sidebar-mini-cal" class="mini-grid"></div>
+        </div>
 
-    <section id="view-analytics" class="view" role="tabpanel" hidden>
-      <div class="view-head">
-        <h1>통계 / BI &amp; LOG</h1>
-        <div class="btn-row"><button class="btn analytics-tab" data-panel="bi" aria-pressed="true" type="button">BI 매트릭스</button><button class="btn analytics-tab" data-panel="logs" aria-pressed="false" type="button">실시간 서버 LOG</button></div>
-        <div class="btn-row">
-          <button class="btn btn-sm" data-action="open-export-bi" type="button">CSV/Excel 추출</button>
-          <button class="btn btn-ghost btn-sm" data-action="refresh-analytics" type="button">새로고침</button>
+        <div class="side-section">
+          <span class="side-label">에이전트</span>
+          <ul id="sidebar-agent-legend" class="legend"></ul>
         </div>
       </div>
-      <div id="analytics-bi"><div class="filter-bar"><div id="metric-period" class="btn-row"><button class="btn" data-days="7">7일</button><button class="btn" data-days="14">14일</button><button class="btn" data-days="30">30일</button><button class="btn" data-days="90">90일</button></div><label>기기 <select id="metric-collector"><option value="">전체</option></select></label><label>에이전트 <select id="metric-agent"><option value="">전체</option></select></label></div><div id="metric-kpis" class="metric-kpis"></div><div class="bi-grid"><section class="panel"><h2>일별 토큰 사용량 추이</h2><div id="metric-trend" class="trend"></div></section><section class="panel"><h2>에이전트별 리소스 및 캐시 효율</h2><div id="metric-agents"></div></section><section class="panel"><h2>인프라별 시간대 가동률</h2><div id="metric-infra" class="scroll-x"></div></section><section class="panel"><h2>프로젝트별 리소스 및 도구 호출</h2><div id="metric-projects" class="scroll-x"></div></section></div></div>
-      <div id="analytics-logs" hidden><div id="log-levels" class="btn-row"></div><div class="filter-bar"><label>이벤트 <select id="log-event"><option value="">전체</option><option>ingest</option><option>http.request</option><option>pairing</option><option>auth</option><option>summarizer</option></select></label><label>검색 <input id="log-q" type="search"></label><button id="log-refresh" class="btn" type="button">새로고침</button><label><input id="log-auto" type="checkbox"> 5초 자동 갱신</label></div><div id="log-table" class="scroll-x"></div></div>
-    </section>
 
-    <!-- 일지 -->
-    <section id="view-journal" class="view" role="tabpanel" aria-label="일지" hidden>
-      <div class="view-head">
-        <h1>일간 일지</h1><div class="btn-row"><button class="btn journal-calendar-view" data-view="month" type="button">월간</button><button class="btn journal-calendar-view" data-view="week" type="button">주간</button><button class="btn" aria-pressed="true" type="button">일간</button></div>
-        <div class="btn-row">
-          <button class="btn btn-ghost btn-sm" data-action="journal-copy" type="button">Markdown 복사</button>
-          <button class="btn btn-ghost btn-sm" data-action="journal-export" type="button">내보내기(.md)</button>
-          <button class="btn btn-sm" data-action="journal-export-csv" type="button">CSV</button>
-          <button class="btn btn-sm" data-action="journal-export-xlsx" type="button">Excel(.xlsx)</button>
-          <button class="btn btn-sm" data-action="open-export-journal" type="button">기간 일괄 추출</button>
-          <button class="btn btn-ghost btn-sm" data-action="refresh-journal" type="button">새로고침</button>
+      <div class="side-bottom">
+        <div class="side-block">
+          <span class="side-label">연결된 기기</span>
+          <div id="sidebar-machines" class="machines"></div>
         </div>
+        <button class="side-btn" data-action="open-export" type="button"><span class="row gap-sm"><span class="icon" aria-hidden="true">download</span>데이터 추출</span></button>
+        <button id="theme-toggle-btn" class="side-btn" type="button">
+          <span class="row gap-sm"><span class="icon theme-icon" aria-hidden="true">light_mode</span><span id="theme-label">라이트 모드</span></span>
+          <kbd class="mono muted">⌘⇧L</kbd>
+        </button>
+        <button id="logout-btn" class="side-btn" type="button" hidden><span class="row gap-sm"><span class="icon" aria-hidden="true">logout</span>로그아웃</span></button>
       </div>
-      <div id="journal-history" class="history-bar" hidden></div>
-      <form id="journal-filters" class="filter-bar">
-        <label>날짜 <input id="j-date" type="date"></label>
-        <label>기기 <select id="j-collector"><option value="">전체</option></select></label>
-        <label>에이전트 <select id="j-agent"><option value="">전체</option></select></label>
-        <label class="grow">검색 <input id="j-q" type="search" placeholder="제목, 요약, 파일…" autocomplete="off"></label>
-        <button class="btn btn-primary btn-sm" type="submit">조회</button>
-      </form>
-      <div id="journal-summary" class="muted small"></div>
-      <div id="journal-list" class="journal-list"></div>
-    </section>
+    </aside>
 
-    <!-- 페어링·기기 -->
-    <section id="view-devices" class="view" role="tabpanel" aria-label="페어링·기기" hidden>
-      <div class="view-head"><h1>기기 · 페어링</h1></div><div id="device-status" class="status-bar"></div>
-      <div class="panel">
-        <h2>새 기기 페어링</h2>
-        <p class="muted">6자리 코드를 발급한 뒤 엣지 기기에서 아래 명령을 실행하세요.</p>
-        <form id="pair-form" class="filter-bar">
-          <label>기기 이름 (선택) <input id="pair-name" type="text" maxlength="128"></label>
-          <label>색상 <input id="pair-color" type="color" value="#3b82f6"></label>
-          <label><input id="pair-auto-approve" type="checkbox" checked> 즉시 승인 후 바로 백필 (사전 승인 1회용 코드)</label>
-          <button class="btn btn-primary" type="submit">6자리 페어링 코드 발급</button>
-        </form>
-        <div id="pair-result" class="pair-result" hidden>
-          <div class="pair-code" id="pair-code" aria-live="polite"></div>
-          <div class="muted small">만료까지 <strong id="pair-countdown"></strong></div>
-          <div class="cmd-list" id="pair-cmds"></div>
-          <p class="small">터미널에 한 줄만 붙여넣으면 설치 → 페어링 → 과거 전체 백필 → 5분 자동 타이머 등록까지 한 번에 완료됩니다. 즉시 승인을 끄면 기기를 승인한 뒤 백필을 다시 실행하세요.</p>
+    <main id="main" class="main" tabindex="-1">
+      <header class="workspace-header">
+        <div class="row wrap gap-md">
+          <div class="row gap-xs" id="period-nav">
+            <button id="nav-prev" class="icon-btn" type="button" aria-label="이전 기간"><span class="icon" aria-hidden="true">chevron_left</span></button>
+            <button id="nav-next" class="icon-btn" type="button" aria-label="다음 기간"><span class="icon" aria-hidden="true">chevron_right</span></button>
+          </div>
+          <h1 id="page-title">AgentLog</h1>
+          <button id="nav-today" class="btn btn-sm" type="button">오늘</button>
         </div>
-      </div>
-      <div class="panel">
-        <h2>승인 대기</h2>
-        <div id="pending-list" class="list"></div>
-      </div>
-      <div class="panel">
-        <h2>등록된 기기</h2>
-        <div id="device-list" class="list"></div>
-      </div>
-    </section>
+        <div class="row wrap gap-sm">
+          <div id="view-switcher" class="segmented" role="group" aria-label="캘린더 보기 전환">
+            <button type="button" data-view="month" aria-pressed="false">월간</button>
+            <button type="button" data-view="week" aria-pressed="false">주간</button>
+            <button type="button" data-view="day" aria-pressed="false">일간</button>
+          </div>
+          <button id="header-export" class="icon-btn" type="button" data-action="open-export-current" aria-label="추출" title="추출"><span class="icon" aria-hidden="true">download</span></button>
+          <button class="icon-btn" type="button" data-action="refresh" aria-label="새로고침" title="새로고침"><span class="icon" aria-hidden="true">refresh</span></button>
+        </div>
+      </header>
 
-    <!-- 설정 -->
-    <section id="view-settings" class="view" role="tabpanel" aria-label="설정" hidden>
-      <div class="view-head"><h1>설정</h1></div>
-      <form id="settings-form" class="settings-form">
-        <fieldset class="panel">
-          <legend>일반</legend>
-          <label>타임존 <input name="timezone" type="text" placeholder="Asia/Seoul" required></label>
-          <label>기본 idle gap (분) <input name="idle_gap_minutes" type="number" min="5" max="60" required></label>
-          <label>지연 임계값 (초) <input name="delayed_threshold_sec" type="number" min="10" required></label>
-          <label>오프라인 임계값 (초) <input name="offline_threshold_sec" type="number" min="30" required></label>
-          <label>outbox 경고 임계값 (건) <input name="outbox_alert_threshold" type="number" min="1" required></label>
-        </fieldset>
-        <fieldset class="panel">
-          <legend>LLM 요약 (선택, OpenAI-compatible)</legend>
-          <label class="switch"><input name="llm_enabled" type="checkbox"> <span>LLM 요약 활성화</span></label>
-          <label>Base URL <input name="llm_base_url" type="url"></label>
-          <label>API Key
-            <input name="llm_api_key" type="password" autocomplete="new-password" placeholder="새 키 입력 시에만 변경">
-            <span id="llm-key-hint" class="muted small"></span>
-          </label>
-          <label>Model <input name="llm_model" type="text" placeholder="gpt-4o-mini"></label>
-          <label>스케줄
-            <select name="llm_schedule">
-              <option value="hourly">매시간 (hourly)</option>
-              <option value="daily">매일 (daily)</option>
-              <option value="manual">수동 (manual)</option>
-            </select>
-          </label>
-          <label class="switch"><input name="llm_include_snippets" type="checkbox"> <span>스니펫 포함 (정제된 짧은 발췌만 전송)</span></label>
-          <label>커스텀 프롬프트 <textarea name="llm_custom_prompt" rows="4" placeholder="비워두면 기본 프롬프트 사용"></textarea></label>
-        </fieldset>
-        <div class="btn-row">
-          <button class="btn btn-primary" type="submit">저장</button>
-          <span id="settings-status" class="muted small" aria-live="polite"></span>
-        </div>
-      </form>
-
-      <section id="password-card" class="panel settings-form" aria-labelledby="password-card-title">
-        <div class="view-head" style="margin-bottom:8px">
-          <h2 id="password-card-title">보안 · 관리자 비밀번호 변경</h2>
-          <span id="pw-source" class="badge" hidden></span>
-        </div>
-        <p id="pw-disabled" class="muted" hidden></p>
-        <form id="password-form" class="pw-form" novalidate hidden>
-          <label>현재 비밀번호
-            <input id="pw-current" name="current_password" type="password" autocomplete="current-password" required>
-          </label>
-          <label>새 비밀번호 (8자 이상)
-            <input id="pw-new" name="new_password" type="password" autocomplete="new-password" minlength="8" required>
-          </label>
-          <label>새 비밀번호 확인
-            <input id="pw-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required>
-          </label>
-          <p id="pw-error" class="error small" role="alert" hidden></p>
-          <p id="pw-success" class="pw-success small" role="status" hidden></p>
-          <div class="btn-row">
-            <button id="pw-submit" class="btn btn-primary" type="submit">비밀번호 변경</button>
+      <!-- 캘린더 -->
+      <section id="view-calendar" class="view" aria-label="캘린더" hidden>
+        <form id="cal-filters" class="filter-strip" onsubmit="return false">
+          <div class="row wrap gap-sm">
+            <label class="sr-only" for="cal-collector">기기 선택</label>
+            <select id="cal-collector" class="control mono"><option value="">모든 기기</option></select>
+            <label class="sr-only" for="cal-agent">에이전트 선택</label>
+            <select id="cal-agent" class="control month-only"></select>
+            <label class="sr-only" for="cal-project">프로젝트 검색</label>
+            <input id="cal-project" class="control mono" type="search" list="cal-project-list" placeholder="모든 프로젝트" autocomplete="off">
+            <datalist id="cal-project-list"></datalist>
+            <div id="cal-agent-chips" class="row wrap gap-xs week-only" role="group" aria-label="에이전트 필터"></div>
+          </div>
+          <div class="gap-box week-only">
+            <label for="cal-gap">유휴 간격 병합</label>
+            <input id="cal-gap" type="range" min="5" max="60" step="5" value="15">
+            <output id="cal-gap-out" class="mono">15분</output>
           </div>
         </form>
+
+        <div id="month-view" class="page wide">
+          <section id="month-kpis" class="kpi-grid kpi-5" aria-label="월간 핵심 지표"></section>
+          <section id="month-calendar" class="month-card" aria-label="월간 캘린더"></section>
+          <section class="stack" aria-label="이번 달 에이전트 작업 요약">
+            <div class="row between wrap gap-sm">
+              <h2 class="headline-md">이번 달 에이전트 작업 요약</h2>
+              <span class="mono muted">벤더 · 동작 인프라 · 핵심 작업 내역</span>
+            </div>
+            <div id="month-agents" class="card-grid-3"></div>
+          </section>
+        </div>
+
+        <div id="week-view" class="week-layout" hidden>
+          <section class="week-main" aria-label="주간 타임그리드">
+            <div id="week-scroll" class="week-scroll"></div>
+          </section>
+          <aside class="rail" aria-label="주간 요약 및 이상 징후">
+            <section class="rail-section">
+              <div class="row between"><h2 class="title-md">주간 에이전트 토큰</h2><span id="cal-token-total" class="mono muted"></span></div>
+              <div id="cal-token-summary" class="stack-sm"></div>
+            </section>
+            <section class="rail-section">
+              <h2 class="title-md">이번 주 에이전트 작업 요약</h2>
+              <div id="cal-work-summary" class="stack-sm"></div>
+            </section>
+            <section class="rail-section">
+              <h2 class="title-md">인프라별 실행 내역</h2>
+              <div id="cal-infra" class="stack-xs"></div>
+            </section>
+            <section class="rail-section">
+              <div class="row between"><h2 class="title-md">이상 징후</h2><span id="cal-anomaly-count" class="badge-error"></span></div>
+              <div id="cal-anomalies" class="stack-sm"></div>
+            </section>
+          </aside>
+        </div>
       </section>
-    </section>
-  </main>
 
-  <!-- 기기 런타임 드로어 -->
-  <div id="drawer" class="drawer" hidden>
-    <div class="drawer-backdrop" data-close="drawer"></div>
-    <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
-      <div class="drawer-head">
-        <h2 id="drawer-title">기기 상세</h2>
-        <button class="icon-btn" data-close="drawer" type="button" aria-label="닫기">✕</button>
-      </div>
-      <div id="drawer-body"></div>
+      <!-- 일간 일지 -->
+      <section id="view-journal" class="view" aria-label="일간 일지" hidden>
+        <div class="page narrow">
+          <section class="panel" aria-label="최근 6개월 활동 히트맵">
+            <div class="row between wrap gap-sm">
+              <span class="label-md muted">최근 6개월 활동 내역 · 잔디 클릭 시 해당 날짜로 이동</span>
+              <span id="activity-meta" class="mono muted"></span>
+            </div>
+            <div id="activity-strip" class="activity-strip"></div>
+          </section>
+
+          <section class="panel" aria-label="오늘의 에이전트 작업 요약">
+            <div class="row between wrap gap-sm">
+              <h2 class="title-md">오늘의 에이전트 작업 요약</h2>
+              <span id="daily-summary-meta" class="mono muted"></span>
+            </div>
+            <div id="daily-summary" class="card-grid-2"></div>
+          </section>
+
+          <form id="journal-filters" class="action-bar" aria-label="일지 검색 및 내보내기">
+            <div class="row wrap gap-sm grow">
+              <div class="search-box">
+                <span class="icon" aria-hidden="true">search</span>
+                <input id="j-q" class="control" type="search" placeholder="작업 내용, 파일 경로, 브랜치 검색..." aria-label="검색" autocomplete="off">
+              </div>
+              <select id="j-collector" class="control" aria-label="기기 필터"><option value="">모든 기기</option></select>
+              <select id="j-agent" class="control" aria-label="에이전트 필터"></select>
+              <input id="j-date" class="control mono" type="date" aria-label="날짜">
+            </div>
+            <div class="row wrap gap-sm">
+              <button class="btn" data-action="journal-copy" type="button"><span class="icon" aria-hidden="true">content_copy</span>마크다운 복사</button>
+              <button class="btn" data-action="journal-export" type="button">.md</button>
+              <button class="btn" data-action="journal-export-csv" type="button">CSV</button>
+              <button class="btn" data-action="journal-export-xlsx" type="button">Excel(.xlsx)</button>
+              <button class="btn" data-action="open-export-journal" type="button">기간 일괄 추출</button>
+            </div>
+          </form>
+
+          <div id="journal-timeline" class="timeline" aria-live="polite"></div>
+
+          <section class="panel">
+            <h2 class="title-md">오늘의 인프라 분포</h2>
+            <div id="journal-infra" class="infra-strip"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- 통계 / BI & LOG -->
+      <section id="view-analytics" class="view" aria-label="통계 / BI &amp; LOG" hidden>
+        <div class="filter-strip">
+          <div class="segmented" role="group" aria-label="분석 패널">
+            <button class="analytics-tab" type="button" data-panel="bi" aria-pressed="true">BI 매트릭스</button>
+            <button class="analytics-tab" type="button" data-panel="logs" aria-pressed="false">실시간 서버 LOG</button>
+          </div>
+          <div class="row wrap gap-sm">
+            <div id="metric-period" class="segmented" role="group" aria-label="기간">
+              <button type="button" data-days="7">7일</button>
+              <button type="button" data-days="14">14일</button>
+              <button type="button" data-days="30">30일</button>
+              <button type="button" data-days="90">90일</button>
+            </div>
+            <select id="metric-collector" class="control mono" aria-label="기기"><option value="">모든 기기</option></select>
+            <select id="metric-agent" class="control" aria-label="에이전트"></select>
+            <button class="btn" data-action="open-export-bi" type="button"><span class="icon" aria-hidden="true">download</span>CSV/Excel 추출</button>
+          </div>
+        </div>
+
+        <div id="analytics-bi" class="page wide">
+          <section id="metric-kpis" class="kpi-grid kpi-4" aria-label="핵심 BI 지표"></section>
+          <div class="bi-row bi-row-trend">
+            <section class="panel spread">
+              <div class="row between wrap gap-sm">
+                <div>
+                  <h2 id="metric-trend-title" class="title-lg">일별 토큰 사용량 추이</h2>
+                  <p class="body-sm muted">일반 토큰(입력/출력) 대비 캐시 읽기 토큰 비율</p>
+                </div>
+                <div class="row gap-md mono muted">
+                  <span class="row gap-xs"><span class="swatch swatch-normal"></span>일반 토큰</span>
+                  <span class="row gap-xs"><span class="swatch swatch-cache"></span>캐시 읽기</span>
+                </div>
+              </div>
+              <div id="metric-trend" class="trend"></div>
+            </section>
+            <section class="panel">
+              <div class="row between gap-sm">
+                <h2 class="title-lg">에이전트별 리소스 및 캐시 효율</h2>
+                <span id="metric-agents-total" class="mono muted"></span>
+              </div>
+              <div id="metric-agents" class="stack"></div>
+            </section>
+          </div>
+          <div class="bi-row bi-row-half">
+            <section class="panel">
+              <div class="row between wrap gap-sm">
+                <h2 class="title-lg">인프라별 시간대 가동률</h2>
+                <span class="row gap-sm">
+                  <span id="metric-infra-meta" class="mono muted"></span>
+                  <button id="metric-infra-toggle" class="btn btn-xs" type="button" aria-pressed="false">24시간 상세</button>
+                </span>
+              </div>
+              <div id="metric-infra" class="scroll-x"></div>
+            </section>
+            <section class="panel spread">
+              <div class="row between wrap gap-sm">
+                <h2 class="title-lg">프로젝트별 리소스 및 도구 호출</h2>
+                <span id="metric-projects-meta" class="mono muted"></span>
+              </div>
+              <div id="metric-projects" class="scroll-x"></div>
+              <div id="metric-chips" class="chip-row"></div>
+            </section>
+          </div>
+        </div>
+
+        <div id="analytics-logs" class="page wide" hidden>
+          <div id="log-levels" class="row wrap gap-xs" role="group" aria-label="로그 레벨"></div>
+          <div class="row wrap gap-sm">
+            <select id="log-event" class="control" aria-label="이벤트">
+              <option value="">모든 이벤트</option>
+              <option>ingest</option>
+              <option>http.request</option>
+              <option>pairing</option>
+              <option>auth</option>
+              <option>summarizer</option>
+              <option>export</option>
+            </select>
+            <input id="log-q" class="control mono" type="search" placeholder="로그 검색" aria-label="로그 검색">
+            <button id="log-refresh" class="btn" type="button"><span class="icon" aria-hidden="true">refresh</span>새로고침</button>
+            <label class="check"><input id="log-auto" type="checkbox"> 5초 자동 갱신</label>
+          </div>
+          <div id="log-table" class="panel flush scroll-x"></div>
+        </div>
+      </section>
+
+      <!-- 기기 및 페어링 -->
+      <section id="view-devices" class="view" aria-label="기기 및 페어링" hidden>
+        <div class="page wide">
+          <section id="device-status" class="kpi-grid kpi-fleet" aria-label="Fleet 상태"></section>
+          <section class="stack">
+            <h2 class="headline-md">등록된 기기</h2>
+            <div id="device-list" class="card-grid-3"></div>
+          </section>
+          <div class="bi-row bi-row-half">
+            <section class="panel">
+              <h2 class="title-lg">새 기기 페어링</h2>
+              <p class="body-sm muted">6자리 코드를 발급한 뒤 엣지 기기에서 아래 명령을 실행하세요.</p>
+              <form id="pair-form" class="form-row">
+                <label class="field">기기 이름 (선택)<input id="pair-name" class="control" type="text" maxlength="128"></label>
+                <label class="field">색상<input id="pair-color" type="color" value="#3b82f6"></label>
+                <label class="check"><input id="pair-auto-approve" type="checkbox" checked> 즉시 승인 후 바로 백필 (사전 승인 1회용 코드)</label>
+                <button class="btn btn-primary" type="submit">6자리 페어링 코드 발급</button>
+              </form>
+              <div id="pair-result" class="pair-result" hidden>
+                <div id="pair-code" class="pair-code" aria-live="polite"></div>
+                <div class="body-sm muted">만료까지 <strong id="pair-countdown" class="mono"></strong></div>
+                <div id="pair-cmds" class="stack-sm"></div>
+                <p class="body-sm muted">터미널에 한 줄만 붙여넣으면 설치 → 페어링 → 과거 전체 백필 → 5분 자동 타이머 등록까지 한 번에 완료됩니다. 즉시 승인을 끄면 기기를 승인한 뒤 백필을 다시 실행하세요.</p>
+              </div>
+            </section>
+            <section class="panel">
+              <h2 class="title-lg">승인 대기</h2>
+              <div id="pending-list" class="stack-sm"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- 설정 -->
+      <section id="view-settings" class="view" aria-label="설정" hidden>
+        <div class="page form-page">
+          <form id="settings-form" class="stack">
+            <fieldset class="panel">
+              <legend class="title-lg">일반</legend>
+              <label class="field">타임존<input class="control mono" name="timezone" type="text" placeholder="Asia/Seoul" required></label>
+              <label class="field">기본 idle gap (분)<input class="control mono" name="idle_gap_minutes" type="number" min="5" max="60" required></label>
+              <label class="field">지연 임계값 (초)<input class="control mono" name="delayed_threshold_sec" type="number" min="10" required></label>
+              <label class="field">오프라인 임계값 (초)<input class="control mono" name="offline_threshold_sec" type="number" min="30" required></label>
+              <label class="field">outbox 경고 임계값 (건)<input class="control mono" name="outbox_alert_threshold" type="number" min="1" required></label>
+            </fieldset>
+            <fieldset class="panel">
+              <legend class="title-lg">LLM 요약 (선택, OpenAI-compatible)</legend>
+              <label class="check"><input name="llm_enabled" type="checkbox"> LLM 요약 활성화</label>
+              <label class="field">Base URL<input class="control mono" name="llm_base_url" type="url"></label>
+              <label class="field">API Key
+                <input class="control mono" name="llm_api_key" type="password" autocomplete="new-password" placeholder="새 키 입력 시에만 변경">
+                <span id="llm-key-hint" class="body-sm muted"></span>
+              </label>
+              <label class="field">Model<input class="control mono" name="llm_model" type="text" placeholder="gpt-4o-mini"></label>
+              <label class="field">스케줄
+                <select class="control" name="llm_schedule">
+                  <option value="hourly">매시간 (hourly)</option>
+                  <option value="daily">매일 (daily)</option>
+                  <option value="manual">수동 (manual)</option>
+                </select>
+              </label>
+              <label class="check"><input name="llm_include_snippets" type="checkbox"> 스니펫 포함 (정제된 짧은 발췌만 전송)</label>
+              <label class="field">커스텀 프롬프트<textarea class="control" name="llm_custom_prompt" rows="4" placeholder="비워두면 기본 프롬프트 사용"></textarea></label>
+            </fieldset>
+            <div class="row gap-md">
+              <button class="btn btn-primary" type="submit">저장</button>
+              <span id="settings-status" class="body-sm muted" aria-live="polite"></span>
+            </div>
+          </form>
+
+          <section id="password-card" class="panel" aria-labelledby="password-card-title">
+            <div class="row between wrap gap-sm">
+              <h2 id="password-card-title" class="title-lg">보안 · 관리자 비밀번호 변경</h2>
+              <span id="pw-source" class="status-badge" hidden></span>
+            </div>
+            <p id="pw-disabled" class="body-sm muted" hidden></p>
+            <form id="password-form" class="stack" novalidate hidden>
+              <label class="field">현재 비밀번호<input id="pw-current" class="control" name="current_password" type="password" autocomplete="current-password" required></label>
+              <label class="field">새 비밀번호 (8자 이상)<input id="pw-new" class="control" name="new_password" type="password" autocomplete="new-password" minlength="8" required></label>
+              <label class="field">새 비밀번호 확인<input id="pw-confirm" class="control" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required></label>
+              <p id="pw-error" class="error-text" role="alert" hidden></p>
+              <p id="pw-success" class="ok-text" role="status" hidden></p>
+              <div><button id="pw-submit" class="btn btn-primary" type="submit">비밀번호 변경</button></div>
+            </form>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 블록 상세 슬라이드오버 -->
+  <div id="block-modal" class="slideover" hidden>
+    <div class="backdrop" data-close="block-modal"></div>
+    <aside class="slide-panel" role="dialog" aria-modal="true" aria-labelledby="block-title">
+      <header class="slide-head">
+        <div class="row gap-sm min0">
+          <span id="block-dot" class="dot dot-lg" aria-hidden="true"></span>
+          <h2 id="block-title" class="title-lg">작업 블록</h2>
+        </div>
+        <button class="ghost-btn" data-close="block-modal" type="button" aria-label="상세 패널 닫기"><span class="icon" aria-hidden="true">close</span></button>
+      </header>
+      <div id="block-body" class="slide-body"></div>
     </aside>
   </div>
 
-  <!-- 블록 상세 모달 -->
-  <div id="block-modal" class="drawer block-drawer" hidden>
-    <div class="drawer-backdrop" data-close="block-modal"></div>
-    <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="block-title">
-      <div class="modal-head">
-        <h2 id="block-title">작업 블록</h2>
-        <button class="icon-btn" data-close="block-modal" type="button" aria-label="닫기">✕</button>
-      </div>
-      <div id="block-body"></div>
-    </div>
+  <!-- 기기 슬라이드오버 -->
+  <div id="drawer" class="slideover" hidden>
+    <div class="backdrop" data-close="drawer"></div>
+    <aside class="slide-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <header class="slide-head">
+        <div class="row gap-sm min0">
+          <span id="drawer-dot" class="dot dot-lg" aria-hidden="true"></span>
+          <h2 id="drawer-title" class="title-lg">기기 상세</h2>
+        </div>
+        <button class="ghost-btn" data-close="drawer" type="button" aria-label="닫기"><span class="icon" aria-hidden="true">close</span></button>
+      </header>
+      <div id="drawer-body" class="slide-body"></div>
+    </aside>
   </div>
 
   <!-- 데이터 추출 모달 -->
   <div id="export-modal" class="modal" hidden>
-    <div class="modal-backdrop" data-close="export-modal"></div>
-    <form id="export-form" class="modal-panel export-panel" role="dialog" aria-modal="true" aria-labelledby="export-title" onsubmit="return false">
-      <div class="modal-head">
-        <h2 id="export-title">데이터 일괄 추출 (CSV / Excel)</h2>
-        <button class="icon-btn" data-close="export-modal" type="button" aria-label="닫기">✕</button>
-      </div>
-      <div class="exp-section">
-        <span class="small muted">빠른 기간 선택</span>
-        <div id="exp-presets" class="btn-row">
-          <button class="btn btn-sm exp-preset" data-preset="today" type="button">오늘</button>
-          <button class="btn btn-sm exp-preset" data-preset="7d" type="button">최근 7일</button>
-          <button class="btn btn-sm exp-preset" data-preset="this-month" type="button">이번 달</button>
-          <button class="btn btn-sm exp-preset" data-preset="last-month" type="button">지난 달</button>
-          <button class="btn btn-sm exp-preset" data-preset="30d" type="button">최근 30일</button>
-          <button class="btn btn-sm exp-preset" data-preset="90d" type="button">최근 90일</button>
+    <div class="backdrop" data-close="export-modal"></div>
+    <form id="export-form" class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="export-title" onsubmit="return false">
+      <header class="row between">
+        <h2 id="export-title" class="title-lg">데이터 일괄 추출 (CSV / Excel)</h2>
+        <button class="ghost-btn" data-close="export-modal" type="button" aria-label="닫기"><span class="icon" aria-hidden="true">close</span></button>
+      </header>
+      <div class="stack-xs">
+        <span class="label-md muted">빠른 기간 선택</span>
+        <div id="exp-presets" class="row wrap gap-xs">
+          <button class="chip exp-preset" data-preset="today" type="button">오늘</button>
+          <button class="chip exp-preset" data-preset="7d" type="button">최근 7일</button>
+          <button class="chip exp-preset" data-preset="this-month" type="button">이번 달</button>
+          <button class="chip exp-preset" data-preset="last-month" type="button">지난 달</button>
+          <button class="chip exp-preset" data-preset="30d" type="button">최근 30일</button>
+          <button class="chip exp-preset" data-preset="90d" type="button">최근 90일</button>
         </div>
       </div>
-      <div class="exp-grid">
-        <label>시작일
-          <input id="exp-from" type="date" required>
-        </label>
-        <label>종료일
-          <input id="exp-to" type="date" required>
-        </label>
-        <label>인프라 (기기)
-          <select id="exp-collector"><option value="">전체</option></select>
-        </label>
-        <label>에이전트
-          <select id="exp-agent"><option value="">전체</option></select>
-        </label>
-        <label>프로젝트
-          <input id="exp-project" type="text" placeholder="프로젝트명 (선택)" autocomplete="off">
-        </label>
-        <label>검색어
-          <input id="exp-q" type="search" placeholder="제목, 요약, 파일… (선택)" autocomplete="off">
-        </label>
+      <div class="form-grid">
+        <label class="field">시작일<input id="exp-from" class="control mono" type="date" required></label>
+        <label class="field">종료일<input id="exp-to" class="control mono" type="date" required></label>
+        <label class="field">인프라 (기기)<select id="exp-collector" class="control"><option value="">모든 기기</option></select></label>
+        <label class="field">에이전트<select id="exp-agent" class="control"></select></label>
+        <label class="field">프로젝트<input id="exp-project" class="control" type="text" placeholder="프로젝트명 (선택)" autocomplete="off"></label>
+        <label class="field">검색어<input id="exp-q" class="control" type="search" placeholder="제목, 요약, 파일… (선택)" autocomplete="off"></label>
       </div>
-      <div id="exp-range-info" class="exp-meta small muted"></div>
-      <p id="exp-error" class="error small" role="alert" hidden></p>
-      <div class="exp-actions">
+      <div id="exp-range-info" class="mono muted"></div>
+      <p id="exp-error" class="error-text" role="alert" hidden></p>
+      <div class="form-grid">
         <button id="exp-btn-xlsx" class="btn btn-primary exp-submit" type="button">
           <span class="exp-btn-title">Excel (.xlsx) 다운로드</span>
-          <small class="exp-btn-sub">3시트: 작업 블록 / 일별 요약 / 인프라·에이전트 요약</small>
+          <small>3시트: 작업 블록 / 일별 요약 / 인프라·에이전트 요약</small>
         </button>
         <button id="exp-btn-csv" class="btn exp-submit" type="button">
           <span class="exp-btn-title">CSV 다운로드</span>
-          <small class="exp-btn-sub">Excel 호환 UTF-8 BOM</small>
+          <small>Excel 호환 UTF-8 BOM</small>
         </button>
       </div>
     </form>
   </div>
 
   <!-- 로그인 모달 -->
-  <div id="login-modal" class="modal" hidden>
-    <div class="modal-backdrop"></div>
+  <div id="login-modal" class="modal modal-login" hidden>
+    <div class="backdrop"></div>
     <form id="login-form" class="modal-panel modal-sm" role="dialog" aria-modal="true" aria-labelledby="login-title">
-      <h2 id="login-title"><span class="brand-mark" aria-hidden="true">◆</span> AgentLog 로그인</h2>
-      <label>관리자 비밀번호
-        <input id="login-password" type="password" autocomplete="current-password" required>
-      </label>
-      <p id="login-error" class="error small" role="alert" hidden></p>
-      <button class="btn btn-primary btn-block" type="submit">로그인</button>
+      <h2 id="login-title" class="row gap-sm title-lg"><span class="brand-mark"><span class="icon" aria-hidden="true">terminal</span></span>AgentLog 로그인</h2>
+      <label class="field">관리자 비밀번호<input id="login-password" class="control" type="password" autocomplete="current-password" required></label>
+      <p id="login-error" class="error-text" role="alert" hidden></p>
+      <button class="btn btn-primary" type="submit">로그인</button>
     </form>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="app.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

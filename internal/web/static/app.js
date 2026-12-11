@@ -1,51 +1,81 @@
 /* AgentLog Web UI — dependency-free vanilla JS.
- * All user/server-provided text is inserted via textContent (no innerHTML of data).
+ * All user/server-provided text is inserted via textContent / createTextNode.
  */
 (function () {
   'use strict';
 
   // ---------------------------------------------------------------- constants
   var API = '/api/v1';
-  var AGENTS = ['claude', 'codex', 'hermes', 'antigravity', 'pi', 'omp'];
+  // Display families: Pi and OMP share one brand ("Pi/OMP").
+  var FAMILIES = [
+    { id: 'claude', label: 'Claude' },
+    { id: 'codex', label: 'Codex' },
+    { id: 'hermes', label: 'Hermes' },
+    { id: 'antigravity', label: 'Antigravity' },
+    { id: 'pi', label: 'Pi/OMP' }
+  ];
+  // Server-side agent filter values.
+  var AGENT_OPTIONS = [['claude', 'Claude'], ['codex', 'Codex'], ['hermes', 'Hermes'], ['antigravity', 'Antigravity'], ['pi', 'Pi'], ['omp', 'OMP']];
   var RUNTIMES = ['claude', 'codex', 'hermes', 'antigravity', 'pi'];
-  var AGENT_COLORS = {
-    claude: '#f59e0b', codex: '#10b981', hermes: '#6366f1',
-    antigravity: '#06b6d4', pi: '#a855f7', omp: '#a855f7'
-  };
   var STATUS = {
-    online: { label: '온라인', color: 'var(--s-online)' },
-    delayed: { label: '지연', color: 'var(--s-delayed)' },
-    offline: { label: '오프라인', color: 'var(--s-offline)' },
-    error: { label: '수집 이상', color: 'var(--s-error)' },
-    paused: { label: '일시중지', color: 'var(--s-paused)' },
-    pending: { label: '승인대기', color: 'var(--s-pending)' }
+    online: { label: '온라인', color: 'var(--codex)' },
+    delayed: { label: '지연', color: 'var(--claude)' },
+    offline: { label: '오프라인', color: 'var(--outline)' },
+    error: { label: '수집 이상', color: 'var(--error)' },
+    paused: { label: '일시중지', color: 'var(--hermes)' },
+    pending: { label: '승인대기', color: 'var(--pi)' }
   };
+  var WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
+  var PERIODS = [
+    { id: 'morning', icon: 'wb_twilight', label: '오전 (06:00–12:00)' },
+    { id: 'afternoon', icon: 'light_mode', label: '오후 (12:00–18:00)' },
+    { id: 'night', icon: 'bedtime', label: '밤 / 심야 (18:00–06:00)' }
+  ];
+  var INFRA_PALETTE = ['#3b82f6', '#10b981', '#f59e0b', '#6366f1', '#ec4899', '#06b6d4', '#a855f7', '#ef4444'];
+  var HOUR_PX = 48;
+  var MIN_BLOCK_PX = 52; // two meta lines plus one title line
 
   var CACHE_TTL_HISTORY = 60000;
   var CACHE_TTL_DATA = 30000;
   var CACHE_MAX_ENTRIES = 80;
 
+  var TABS = ['calendar', 'journal', 'analytics', 'devices', 'settings'];
+
   var state = {
-    tab: 'dashboard',
+    tab: 'calendar',
     auth: { mode: 'none', authenticated: true },
     settings: null,
     collectors: [],
-    dashboard: null,
-    blocks: null,
-    blockIndex: {},
+    date: '',            // selected day (YYYY-MM-DD, configured timezone)
+    miniMonth: '',       // month shown in the sidebar mini calendar (YYYY-MM)
+    calView: 'month',
+    calData: null,
+    calDataKey: '',
+    agentsOff: {},       // calendar agent families toggled off (client-side filter)
+    weekScrolled: '',
     journal: null,
-    calendar: null,
-    fcStatus: 'idle', // idle | loading | ready | failed
-    calRange: null,
+    metrics: null,
+    metricDays: 14,
+    metricOffset: 0,
+    infraDetail: false,
+    logLevel: '',
+    logOpen: {},
+    blockIndex: {},
+    openBlockId: '',
     pairTimer: null,
-    dashTimer: null,
+    logTimer: null,
+    fleetTimer: null,
     calSeq: 0,
     journalSeq: 0,
     metricSeq: 0,
+    logSeq: 0,
+    deviceSeq: 0,
+    cacheGen: 0,
     apiCache: {},
     apiInflight: {},
-    historyRendered: {},
-    exportIdleGap: ''
+    exportIdleGap: '',
+    returnFocus: null,
+    wired: false
   };
 
   // ---------------------------------------------------------------- helpers
@@ -76,28 +106,61 @@
     el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
   }
   function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
+  function icon(name) { return h('span', { class: 'icon', 'aria-hidden': 'true' }, name); }
+  function empty(msg) { return h('div', { class: 'empty' }, msg); }
 
+  function asArray(v, key) {
+    if (Array.isArray(v)) return v;
+    if (v && key && Array.isArray(v[key])) return v[key];
+    return [];
+  }
+  function sum(list, fn) { return list.reduce(function (n, x) { return n + (fn(x) || 0); }, 0); }
+  function uniq(list) { return list.filter(function (x, i) { return x && list.indexOf(x) === i; }); }
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  // ---------------------------------------------------------------- formatting
   function fmtNum(n) {
     n = Number(n) || 0;
     if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+    if (n >= 1e7) return (n / 1e6).toFixed(1) + 'M';
     if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
-    if (n >= 1e4) return (n / 1e3).toFixed(1) + 'k';
-    return n.toLocaleString('ko-KR');
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+    return String(n);
   }
+  function fmtCount(n) { return (Number(n) || 0).toLocaleString('ko-KR'); }
+  function fmtDur(sec) {
+    var m = Math.round((Number(sec) || 0) / 60);
+    if (m < 60) return m + '분';
+    return Math.floor(m / 60) + '시간 ' + (m % 60) + '분';
+  }
+  function fmtHours(sec) { return ((Number(sec) || 0) / 3600).toFixed(1) + '시간'; }
+  function fmtH(sec) { return ((Number(sec) || 0) / 3600).toFixed(1) + 'h'; }
+  function pct(n) { return (Number(n) || 0).toFixed(1) + '%'; }
+
   function tz() { return (state.settings && state.settings.timezone) || 'Asia/Seoul'; }
-  function safeTZ(fn) {
-    try { return fn(tz()); } catch (e) { return fn(undefined); }
+  var partsCache = {};
+  /** Wall-clock parts of an epoch-seconds timestamp in the configured zone. */
+  function tzParts(ts) {
+    var z = tz();
+    if (!partsCache[z]) {
+      var opts = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+      try { opts.timeZone = z; partsCache[z] = new Intl.DateTimeFormat('en-CA', opts); }
+      catch (e) { delete opts.timeZone; partsCache[z] = new Intl.DateTimeFormat('en-CA', opts); }
+    }
+    var p = {};
+    partsCache[z].formatToParts(new Date(ts * 1000)).forEach(function (x) { p[x.type] = x.value; });
+    return { date: p.year + '-' + p.month + '-' + p.day, hour: Number(p.hour) % 24, minute: Number(p.minute) };
   }
+  function dayOf(ts) { return tzParts(ts).date; }
   function fmtTime(ts) {
     if (!ts) return '-';
-    return safeTZ(function (z) { return new Date(ts * 1000).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: z }); });
+    var p = tzParts(ts);
+    return pad2(p.hour) + ':' + pad2(p.minute);
   }
   function fmtDateTime(ts) {
     if (!ts) return '-';
-    return safeTZ(function (z) { return new Date(ts * 1000).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: z }); });
-  }
-  function fmtDay(d) {
-    return d.toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'short' });
+    var d = dayOf(ts);
+    return d.slice(5, 7) + '/' + d.slice(8) + ' ' + fmtTime(ts);
   }
   function fmtAgo(ts) {
     if (!ts) return '기록 없음';
@@ -107,16 +170,9 @@
     if (s < 86400) return Math.floor(s / 3600) + '시간 전';
     return fmtDateTime(ts);
   }
-  function fmtDur(sec) {
-    sec = Number(sec) || 0;
-    var m = Math.round(sec / 60);
-    if (m < 60) return m + '분';
-    return Math.floor(m / 60) + '시간 ' + (m % 60) + '분';
-  }
-  function todayISO() {
-    // YYYY-MM-DD in the configured timezone.
-    return safeTZ(function (z) { return new Intl.DateTimeFormat('en-CA', { timeZone: z, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()); });
-  }
+
+  // Calendar-date arithmetic on ISO strings (timezone independent).
+  function todayISO() { return dayOf(Math.floor(Date.now() / 1000)); }
   function parseISO(iso) {
     var p = String(iso || '').split('-');
     if (p.length !== 3) return null;
@@ -124,83 +180,138 @@
     if (!y || !m || !d) return null;
     return new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
   }
-  function formatUTCISO(d) {
-    return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
-  }
+  function formatUTCISO(d) { return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()); }
   function shiftISO(iso, days) {
     var d = parseISO(iso);
     if (!d) return iso;
     d.setUTCDate(d.getUTCDate() + days);
     return formatUTCISO(d);
   }
+  function shiftMonth(iso, n) {
+    var d = parseISO(iso);
+    var first = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + n, 1, 12));
+    var last = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0, 12)).getUTCDate();
+    first.setUTCDate(Math.min(d.getUTCDate(), last));
+    return formatUTCISO(first);
+  }
   function isoDiffDays(fromISO, toISO) {
     var a = parseISO(fromISO), b = parseISO(toISO);
     if (!a || !b) return NaN;
     return Math.round((b.getTime() - a.getTime()) / 86400000);
   }
-  function agentColor(a) { return AGENT_COLORS[a] || '#7a8494'; }
-  function totalTokens(t) { t = t || {}; return (t.input || 0) + (t.output || 0) + (t.cache_read || 0) + (t.cache_write || 0) + (t.reasoning || 0); }
-  function nonCache(t) { t = t || {}; return (t.input || 0) + (t.output || 0) + (t.reasoning || 0); }
-  function asArray(v, key) {
-    if (Array.isArray(v)) return v;
-    if (v && key && Array.isArray(v[key])) return v[key];
-    return [];
-  }
-  var INFRA_PALETTE = ['#3b82f6', '#10b981', '#f59e0b', '#6366f1', '#ec4899', '#06b6d4', '#a855f7', '#ef4444'];
-  function collectorLabel(c) { return c.name || c.hostname || c.id; }
-  function collectorOptionLabel(c) {
-    var base = collectorLabel(c);
-    return c.last_ip ? base + ' (' + c.last_ip + ')' : base;
-  }
-  function collectorColor(color) { return color && /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#6b7280'; }
-  function infraPill(name, color, ip, opts) {
-    opts = opts || {};
-    var tag = opts.onclick ? 'button' : 'span';
-    var attrs = { class: 'infra-pill', style: { '--infra': collectorColor(color) } };
-    if (opts.onclick) { attrs.type = 'button'; attrs.onclick = opts.onclick; }
-    if (opts.title) attrs.title = opts.title;
-    return h(tag, attrs,
-      h('span', { class: 'infra-dot', 'aria-hidden': 'true' }),
-      h('span', { class: 'infra-name' }, name || '-'),
-      ip ? h('span', { class: 'ip-tag' }, ip) : null,
-      opts.extra ? h('span', { class: 'small muted' }, opts.extra) : null);
-  }
-  function buildCollectorEditor(c, onSaved) {
-    var nameIn = h('input', { type: 'text', value: c.name || c.hostname || '', maxlength: '100', placeholder: '인프라 이름 (예: mac-mini, rocky10)', 'aria-label': '인프라 이름' });
-    var colorIn = h('input', { type: 'color', value: collectorColor(c.color), 'aria-label': '인프라 색상' });
-    var saveBtn = h('button', { class: 'btn btn-primary btn-sm', type: 'button' }, '저장');
-    var presets = h('div', { class: 'color-presets' }, INFRA_PALETTE.map(function (hex) {
-      return h('button', { class: 'color-swatch', type: 'button', title: hex, 'aria-label': '색상 ' + hex, style: { background: hex }, onclick: function () { colorIn.value = hex; } });
-    }));
-    function submit() {
-      var name = nameIn.value.trim();
-      if (!name) { toast('인프라 이름을 입력하세요', true); nameIn.focus(); return; }
-      saveBtn.disabled = true;
-      api('PATCH', '/collectors/' + encodeURIComponent(c.id), { name: name, color: colorIn.value }).then(function (updated) {
-        invalidateCache();
-        toast('인프라 정보를 저장했습니다');
-        if (onSaved) onSaved(updated);
-      }).catch(function (e) {
-        toast('저장 실패: ' + e.message, true);
-      }).then(function () { saveBtn.disabled = false; });
-    }
-    saveBtn.addEventListener('click', submit);
-    nameIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
-    return h('div', { class: 'infra-edit-box' },
-      h('div', { class: 'infra-edit-row' }, nameIn, colorIn, saveBtn),
-      presets);
+  function weekdayOf(iso) { return parseISO(iso).getUTCDay(); }
+  function monthStart(iso) { return iso.slice(0, 7) + '-01'; }
+  function monthEnd(iso) { return shiftISO(shiftMonth(monthStart(iso), 1), -1); }
+  function weekStart(iso) { return shiftISO(iso, -((weekdayOf(iso) + 6) % 7)); } // Monday
+  function monthLabel(iso) { return Number(iso.slice(0, 4)) + '년 ' + Number(iso.slice(5, 7)) + '월'; }
+  function dayLabel(iso) { return monthLabel(iso) + ' ' + Number(iso.slice(8)) + '일 (' + WEEKDAYS[weekdayOf(iso)] + ')'; }
+  function mmdd(iso) { return iso.slice(5, 7) + '/' + iso.slice(8); }
+  function weekLabel(iso) {
+    var a = weekStart(iso), b = shiftISO(a, 6);
+    var tail = a.slice(0, 7) === b.slice(0, 7) ? Number(b.slice(8)) + '일'
+      : (a.slice(0, 4) === b.slice(0, 4) ? Number(b.slice(5, 7)) + '월 ' : monthLabel(b) + ' ') + Number(b.slice(8)) + '일';
+    return monthLabel(a) + ' ' + Number(a.slice(8)) + '일 – ' + tail;
   }
 
+  // ---------------------------------------------------------------- domain
+  function famOf(a) {
+    if (a === 'omp') return 'pi';
+    return FAMILIES.some(function (f) { return f.id === a; }) ? a : 'other';
+  }
+  function famLabel(id) {
+    var f = FAMILIES.filter(function (x) { return x.id === id; })[0];
+    return f ? f.label : '기타';
+  }
+  function agentLabel(a) { return famOf(a) === 'other' ? (a || '-') : famLabel(famOf(a)); }
+  function agClass(a) { return 'ag-' + famOf(a); }
+  function totalTokens(t) { t = t || {}; return (t.input || 0) + (t.output || 0) + (t.cache_read || 0) + (t.cache_write || 0) + (t.reasoning || 0); }
+  function nonCache(t) { t = t || {}; return (t.input || 0) + (t.output || 0) + (t.reasoning || 0); }
+  function cacheRate(t) {
+    t = t || {};
+    var d = (t.input || 0) + (t.cache_read || 0) + (t.cache_write || 0);
+    return d > 0 ? (t.cache_read || 0) / d * 100 : 0;
+  }
+  function addTokens(into, t) {
+    t = t || {};
+    ['input', 'output', 'cache_read', 'cache_write', 'reasoning'].forEach(function (k) { into[k] = (into[k] || 0) + (t[k] || 0); });
+    return into;
+  }
+  function tokensOf(blocks) { return blocks.reduce(function (acc, b) { return addTokens(acc, b.tokens); }, {}); }
+  function duration(blocks) { return sum(blocks, function (b) { return b.duration_sec; }); }
+  function hasAnomaly(b) { return asArray(b.anomalies).length > 0; }
+  function anomalyText(b) { return asArray(b.anomalies).map(function (a) { return a.label || a.code; }).join(', '); }
+  function summaryText(b) { return b.llm_summary || b.rule_summary || ''; }
+
+  function collectorLabel(c) { return c.name || c.hostname || c.id; }
+  function collectorOptionLabel(c) { return c.last_ip ? collectorLabel(c) + ' (' + c.last_ip + ')' : collectorLabel(c); }
+  function collectorColor(color) { return color && /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#6b7280'; }
+  function osLabel(os) { return { darwin: 'macOS', linux: 'Linux', windows: 'Windows' }[os] || os || ''; }
+  function infraName(b) { return b.collector_name || b.collector_id || '-'; }
+  function infraText(m) { return m.ip ? m.name + ' · ' + m.ip : m.name; }
+
+  function groupBy(list, keyFn) {
+    var map = {}, order = [];
+    list.forEach(function (x) {
+      var k = keyFn(x);
+      if (!map[k]) { map[k] = []; order.push(k); }
+      map[k].push(x);
+    });
+    return order.map(function (k) { return { key: k, items: map[k] }; });
+  }
+  /** Per-collector rollup of blocks, busiest first. */
+  function infraRollup(blocks) {
+    return groupBy(blocks, function (b) { return b.collector_id || b.collector_name || 'unknown'; }).map(function (g) {
+      var b = g.items[0];
+      return { id: b.collector_id || '', name: infraName(b), color: b.collector_color, ip: b.collector_ip, count: g.items.length, sec: duration(g.items), tokens: tokensOf(g.items) };
+    }).sort(function (a, b) { return b.sec - a.sec; });
+  }
+  /** Per-agent-family rollup of blocks in the canonical family order. */
+  function agentRollup(blocks) {
+    var order = FAMILIES.map(function (f) { return f.id; }).concat('other');
+    return groupBy(blocks, function (b) { return famOf(b.agent); }).map(function (g) {
+      return { fam: g.key, items: g.items, sec: duration(g.items), tokens: tokensOf(g.items) };
+    }).sort(function (a, b) { return order.indexOf(a.fam) - order.indexOf(b.fam); });
+  }
+  /** Short "what was worked on" line from titles and projects, falling back to summaries. */
+  function workDigest(items, max) {
+    var recent = items.slice().sort(function (a, b) { return (b.duration_sec || 0) - (a.duration_sec || 0); });
+    var titles = uniq(recent.map(function (b) { return b.title; })).slice(0, max);
+    var projects = uniq(recent.map(function (b) { return b.project; })).slice(0, 3);
+    if (titles.length) return (projects.length ? projects.join(', ') + ' — ' : '') + titles.join(', ');
+    var summaries = uniq(recent.map(summaryText)).slice(0, 1);
+    if (summaries.length) return summaries[0].length > 160 ? summaries[0].slice(0, 160) + '…' : summaries[0];
+    return projects.length ? projects.join(', ') : '요약할 제목이 없습니다.';
+  }
+
+  function infraTag(name, color, ip, onclick) {
+    var attrs = { class: 'infra-tag', style: { '--infra': collectorColor(color) } };
+    if (onclick) { attrs.type = 'button'; attrs.onclick = onclick; attrs.title = name + ' 필터'; }
+    return h(onclick ? 'button' : 'span', attrs,
+      h('span', { class: 'dot', 'aria-hidden': 'true' }),
+      h('span', { class: 'truncate' }, ip ? name + ' · ' + ip : name));
+  }
+  function agentBadge(agent) {
+    return h('span', { class: 'agent-badge ' + agClass(agent) }, h('span', { class: 'dot', 'aria-hidden': 'true' }), agentLabel(agent));
+  }
+  function statusBadge(status, c) {
+    var s = STATUS[status] || { label: status || '알 수 없음', color: 'var(--outline)' };
+    var label = s.label;
+    if (c && status === 'delayed' && c.last_heartbeat_at) label += ' ' + Math.max(1, Math.floor((Date.now() / 1000 - c.last_heartbeat_at) / 60)) + '분';
+    if (c && status === 'offline' && c.last_heartbeat_at) label += ' · ' + fmtDateTime(c.last_heartbeat_at);
+    return h('span', { class: 'status-badge', style: { '--badge': s.color } }, label);
+  }
+
+  // ---------------------------------------------------------------- feedback
   var toastTimer = null;
   function toast(msg, isError) {
     var t = $('#toast');
     t.textContent = msg;
-    t.style.background = isError ? 'var(--s-error)' : '';
-    t.style.color = isError ? '#fff' : '';
+    t.classList.toggle('is-error', !!isError);
     t.hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.hidden = true; }, 3200);
   }
+  function isAuthError(e) { return e && e.message === '로그인이 필요합니다'; }
 
   function copyText(text) {
     if (navigator.clipboard && window.isSecureContext) {
@@ -216,6 +327,13 @@
     ta.select();
     try { document.execCommand('copy'); toast('복사했습니다'); } catch (e) { toast('복사 실패', true); }
     document.body.removeChild(ta);
+  }
+  function saveBlob(blob, filename) {
+    var url = URL.createObjectURL(blob);
+    var a = h('a', { href: url, download: filename });
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 100);
   }
 
   // ---------------------------------------------------------------- API
@@ -234,8 +352,7 @@
         var data = null;
         if (txt) { try { data = JSON.parse(txt); } catch (e) { data = txt; } }
         if (!res.ok) {
-          var msg = (data && (data.error || data.message)) || ('HTTP ' + res.status);
-          var err = new Error(msg);
+          var err = new Error((data && (data.error || data.message)) || ('HTTP ' + res.status));
           err.status = res.status;
           throw err;
         }
@@ -253,14 +370,11 @@
     return parts.length ? '?' + parts.join('&') : '';
   }
 
-  // Short-lived in-memory client cache for instant navigation.
+  // Short-lived client cache: TTL, in-flight dedup, stale-while-revalidate.
   function cacheGet(key, ttlMs) {
     var entry = state.apiCache[key];
     if (!entry) return null;
-    if (Date.now() - entry.ts > ttlMs) {
-      delete state.apiCache[key];
-      return null;
-    }
+    if (Date.now() - entry.ts > ttlMs) { delete state.apiCache[key]; return null; }
     return entry;
   }
   function cacheSet(key, data) {
@@ -272,53 +386,46 @@
     state.apiCache[key] = { data: data, ts: Date.now() };
   }
   function invalidateCache(prefix) {
-    if (!prefix) {
-      state.apiCache = {};
-      state.historyRendered = {};
-      return;
-    }
+    // Responses already in flight predate the mutation and must not be reused.
+    state.cacheGen++;
+    state.apiInflight = {};
     Object.keys(state.apiCache).forEach(function (k) {
-      if (k.indexOf(prefix) === 0) delete state.apiCache[k];
+      if (!prefix || k.indexOf(prefix) === 0) delete state.apiCache[k];
     });
-    if (prefix === '/activity-days') state.historyRendered = {};
   }
-  function cachedGet(path, ttlMs, opts) {
-    opts = opts || {};
-    var force = opts.force === true;
-    if (!force) {
-      var hit = cacheGet(path, ttlMs);
-      if (hit) {
-        if (opts.onRefresh && (Date.now() - hit.ts) > ttlMs * 0.6 && !state.apiInflight[path]) {
-          state.apiInflight[path] = api('GET', path).then(function (fresh) {
-            delete state.apiInflight[path];
-            cacheSet(path, fresh);
-            opts.onRefresh(fresh);
-            return fresh;
-          }).catch(function () { delete state.apiInflight[path]; });
-        }
-        return Promise.resolve(hit.data);
-      }
-    }
-    if (!force && state.apiInflight[path]) return state.apiInflight[path];
+  function fetchAndCache(path) {
+    if (state.apiInflight[path]) return state.apiInflight[path];
+    var gen = state.cacheGen;
     var p = api('GET', path).then(function (data) {
-      delete state.apiInflight[path];
-      cacheSet(path, data);
+      if (gen === state.cacheGen) { delete state.apiInflight[path]; cacheSet(path, data); }
       return data;
-    }).catch(function (err) {
-      delete state.apiInflight[path];
+    }, function (err) {
+      if (gen === state.cacheGen) delete state.apiInflight[path];
       throw err;
     });
     state.apiInflight[path] = p;
     return p;
   }
+  function cachedGet(path, ttlMs, opts) {
+    opts = opts || {};
+    if (opts.force) { delete state.apiCache[path]; delete state.apiInflight[path]; return fetchAndCache(path); }
+    var hit = cacheGet(path, ttlMs);
+    if (!hit) return fetchAndCache(path);
+    if (opts.onRefresh && Date.now() - hit.ts > ttlMs * 0.6 && !state.apiInflight[path]) {
+      fetchAndCache(path).then(opts.onRefresh, function () {});
+    }
+    return Promise.resolve(hit.data);
+  }
 
   // ---------------------------------------------------------------- auth
+  function syncLogoutButton() {
+    $('#logout-btn').hidden = !(state.auth.mode === 'password' && state.auth.authenticated);
+  }
   function checkAuth() {
     return api('GET', '/auth/status').then(function (s) {
       state.auth = s || { mode: 'none', authenticated: true };
-      var needLogin = state.auth.mode === 'password' && !state.auth.authenticated;
-      $('#logout-btn').hidden = !(state.auth.mode === 'password' && state.auth.authenticated);
-      if (needLogin) { showLogin(); return false; }
+      syncLogoutButton();
+      if (state.auth.mode === 'password' && !state.auth.authenticated) { showLogin(); return false; }
       hideLogin();
       return true;
     }).catch(function () {
@@ -333,17 +440,15 @@
     setTimeout(function () { $('#login-password').focus(); }, 0);
   }
   function hideLogin() { $('#login-modal').hidden = true; }
-
   function onLogin(e) {
     e.preventDefault();
     var err = $('#login-error');
     err.hidden = true;
-    var pw = $('#login-password').value;
-    api('POST', '/auth/login', { password: pw }).then(function () {
+    api('POST', '/auth/login', { password: $('#login-password').value }).then(function () {
       $('#login-password').value = '';
       return checkAuth();
     }).then(function (ok) {
-      if (ok) { hideLogin(); boot(); }
+      if (ok) { hideLogin(); invalidateCache(); boot(); }
     }).catch(function (ex) {
       err.textContent = ex.status === 429 ? '시도가 너무 많습니다. 잠시 후 다시 시도하세요.' : '비밀번호가 올바르지 않습니다.';
       err.hidden = false;
@@ -353,58 +458,215 @@
     api('POST', '/auth/logout').catch(function () {}).then(function () {
       invalidateCache();
       state.auth.authenticated = false;
-      $('#logout-btn').hidden = true;
+      syncLogoutButton();
       showLogin();
     });
   }
 
-  // ---------------------------------------------------------------- tabs / routing
-  var TABS = ['dashboard', 'calendar', 'journal', 'analytics', 'devices', 'settings'];
+  // ---------------------------------------------------------------- routing / shell
   function tabFromLocation() {
-    var p = location.pathname.replace(/^\/+/, '').split('/')[0];
     var hsh = location.hash.replace(/^#\/?/, '');
     if (TABS.indexOf(hsh) >= 0) return hsh;
-    if (TABS.indexOf(p) >= 0) return p;
-    return 'dashboard';
+    var p = location.pathname.replace(/^\/+/, '').split('/')[0];
+    if (p === 'dashboard') return 'devices';
+    return TABS.indexOf(p) >= 0 ? p : 'calendar';
   }
   function setTab(tab, push) {
-    if (TABS.indexOf(tab) < 0) tab = 'dashboard';
+    if (TABS.indexOf(tab) < 0) tab = 'calendar';
     state.tab = tab;
-    $all('.tab').forEach(function (b) { b.setAttribute('aria-selected', String(b.dataset.tab === tab)); });
-    $('#sidebar').classList.remove('open');
+    $all('.nav-item').forEach(function (a) {
+      if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    });
     TABS.forEach(function (t) { $('#view-' + t).hidden = t !== tab; });
-    if (push) history.pushState({ tab: tab }, '', '/' + (tab === 'dashboard' ? '' : tab));
+    closeSidebar();
+    if (push && location.pathname !== '/' + tab) history.pushState({ tab: tab }, '', '/' + tab);
+    window.scrollTo(0, 0);
     loadTab(tab);
   }
   function loadTab(tab) {
     if (state.auth.mode === 'password' && !state.auth.authenticated) return;
-    clearInterval(state.dashTimer);
     clearInterval(state.logTimer);
-    if (tab === 'dashboard') {
-      loadDashboard();
-      state.dashTimer = setInterval(loadDashboard, 30000);
-    } else if (tab === 'calendar') {
-      loadHistory('calendar');
-      ensureCollectors().then(initCalendar);
-    } else if (tab === 'journal') {
-      loadHistory('journal');
-      ensureCollectors().then(loadJournal);
-    } else if (tab === 'analytics') {
-      ensureCollectors().then(function () { loadMetrics(); if (!$('#analytics-logs').hidden) loadLogs(); });
-    } else if (tab === 'devices') {
-      loadDevices();
-      api('GET', '/dashboard').then(function (d) { var x = clear($('#device-status')); ['online','delayed','offline','error','paused','pending'].forEach(function(k) { x.appendChild(h('span', {class:'badge'}, STATUS[k].label + ' ' + (d[k + '_count'] || 0))); }); x.appendChild(h('span', null, '오늘 토큰 ' + fmtNum(totalTokens(d.today_tokens)))); }).catch(function() {});
-    } else if (tab === 'settings') {
-      loadSettingsForm();
-      refreshAuthStatus();
-    }
+    renderHeader();
+    renderMiniCalendar();
+    if (tab === 'calendar') ensureCollectors().then(loadCalendar);
+    else if (tab === 'journal') { loadActivity(); ensureCollectors().then(function () { loadJournal(); }); }
+    else if (tab === 'analytics') ensureCollectors().then(function () { if (logsVisible()) loadLogs(); else loadMetrics(); });
+    else if (tab === 'devices') loadDevices();
+    else if (tab === 'settings') { loadSettingsForm(); refreshAuthStatus(); }
+  }
+  function currentView() { return state.tab === 'journal' ? 'day' : state.tab === 'calendar' ? state.calView : ''; }
+
+  function renderHeader() {
+    var tab = state.tab;
+    var dated = tab === 'calendar' || tab === 'journal' || tab === 'analytics';
+    var title = '설정';
+    if (tab === 'calendar') title = state.calView === 'month' ? monthLabel(state.date) : weekLabel(state.date);
+    else if (tab === 'journal') title = dayLabel(state.date);
+    else if (tab === 'analytics') {
+      var r = metricRange();
+      title = '통계 및 BI · ' + (state.metricOffset ? mmdd(r.from) + ' – ' + mmdd(r.to) : '최근 ' + state.metricDays + '일');
+    } else if (tab === 'devices') title = '기기 및 페어링';
+    $('#page-title').textContent = title;
+    document.title = 'AgentLog';
+    $('#period-nav').hidden = !dated;
+    $('#nav-today').hidden = !dated;
+    $('#view-switcher').hidden = !dated;
+    $('#header-export').hidden = !dated;
+    var view = currentView();
+    $all('#view-switcher button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.view === view)); });
+    var unit = tab === 'calendar' ? (state.calView === 'month' ? '달' : '주') : tab === 'journal' ? '날짜' : '기간';
+    $('#nav-prev').setAttribute('aria-label', '이전 ' + unit);
+    $('#nav-next').setAttribute('aria-label', '다음 ' + unit);
   }
 
-  // ---------------------------------------------------------------- collectors / filters
+  function selectDate(iso) {
+    state.date = iso;
+    state.miniMonth = iso.slice(0, 7);
+    $('#j-date').value = iso;
+  }
+  function openDay(iso) {
+    selectDate(iso);
+    setTab('journal', true);
+  }
+  function movePeriod(n) {
+    if (state.tab === 'calendar') {
+      selectDate(state.calView === 'month' ? shiftMonth(state.date, n) : shiftISO(state.date, n * 7));
+      loadTab('calendar');
+    } else if (state.tab === 'journal') {
+      selectDate(shiftISO(state.date, n));
+      loadTab('journal');
+    } else if (state.tab === 'analytics') {
+      state.metricOffset = Math.min(0, state.metricOffset + n);
+      renderHeader();
+      if (!logsVisible()) loadMetrics();
+    }
+  }
+  function goToday() {
+    selectDate(todayISO());
+    state.metricOffset = 0;
+    state.weekScrolled = '';
+    loadTab(state.tab);
+  }
+  function switchView(view) {
+    if (view === 'day') { setTab('journal', true); return; }
+    state.calView = view;
+    setTab('calendar', true);
+  }
+
+  function openSidebar() {
+    $('#sidebar').classList.add('open');
+    $('#sidebar-backdrop').hidden = false;
+    $('#mobile-menu').setAttribute('aria-expanded', 'true');
+  }
+  function closeSidebar() {
+    $('#sidebar').classList.remove('open');
+    $('#sidebar-backdrop').hidden = true;
+    $('#mobile-menu').setAttribute('aria-expanded', 'false');
+  }
+
+  function syncThemeControls() {
+    var light = document.documentElement.getAttribute('data-theme') === 'light';
+    $all('.theme-icon').forEach(function (el) { el.textContent = light ? 'dark_mode' : 'light_mode'; });
+    $('#theme-label').textContent = light ? '다크 모드' : '라이트 모드';
+  }
+  function toggleTheme() {
+    var next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', next);
+    try { localStorage.setItem('agentlog.theme', next); } catch (e) {}
+    syncThemeControls();
+  }
+
+  function loadVersion() {
+    return fetch('/healthz', { credentials: 'same-origin' }).then(function (res) { return res.json(); }).then(function (r) {
+      if (!r || !r.version) return;
+      var el = $('#brand-version');
+      el.textContent = 'v' + String(r.version).replace(/^v/, '');
+      el.hidden = false;
+    }).catch(function () {});
+  }
+
+  // ---------------------------------------------------------------- sidebar
+  var miniSeq = 0;
+  function activityMonthsFor(month) {
+    var now = todayISO();
+    var back = (Number(now.slice(0, 4)) - Number(month.slice(0, 4))) * 12 + Number(now.slice(5, 7)) - Number(month.slice(5, 7));
+    return back < 6 ? '/activity-days?months=6' : '/activity-days?months=24';
+  }
+  function renderMiniCalendar() {
+    var month = state.miniMonth;
+    var first = month + '-01';
+    var seq = ++miniSeq;
+    function paint(active) {
+      var grid = clear($('#sidebar-mini-cal'));
+      $('#mini-month').textContent = monthLabel(first);
+      for (var i = 0; i < weekdayOf(first); i++) grid.appendChild(h('span'));
+      var last = Number(monthEnd(first).slice(8)), today = todayISO();
+      for (var d = 1; d <= last; d++) {
+        (function (iso, n) {
+          var cls = 'mini-day' + (active[iso] ? ' active' : '') + (iso === today ? ' today' : '') + (iso === state.date ? ' selected' : '');
+          grid.appendChild(h('button', { class: cls, type: 'button', 'aria-label': dayLabel(iso) + ' 일지 보기' + (active[iso] ? ' (활동 있음)' : ''), onclick: function () { openDay(iso); } }, n));
+        })(month + '-' + pad2(d), d);
+      }
+    }
+    var path = activityMonthsFor(month);
+    var hit = cacheGet(path, CACHE_TTL_HISTORY);
+    paint(hit ? activityMap(hit.data) : {});
+    if (!hit) cachedGet(path, CACHE_TTL_HISTORY).then(function (r) { if (seq === miniSeq) paint(activityMap(r)); }).catch(function () {});
+  }
+  function activityMap(r) {
+    var map = {};
+    asArray(r && r.days).forEach(function (d) { if (/^\d{4}-\d{2}-\d{2}$/.test(d.date)) map[d.date] = d; });
+    return map;
+  }
+
+  /** Agent share of active time in whatever range the current view loaded. */
+  function renderLegend(secByFam, basis) {
+    var list = clear($('#sidebar-agent-legend'));
+    var total = sum(Object.keys(secByFam || {}), function (k) { return secByFam[k]; });
+    FAMILIES.forEach(function (f) {
+      var share = total ? Math.round((secByFam[f.id] || 0) / total * 100) + '%' : '–';
+      list.appendChild(h('li', { class: 'ag-' + f.id, title: basis ? basis + ' 활성 시간 비중' : null },
+        h('span', { class: 'row gap-sm' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), f.label),
+        h('span', { class: 'mono muted' }, share)));
+    });
+  }
+  function legendFromBlocks(blocks, basis) {
+    var by = {}, total = 0;
+    blocks.forEach(function (b) { var f = famOf(b.agent), v = b.duration_sec || 0; by[f] = (by[f] || 0) + v; total += v; });
+    if (!total && blocks.length) {
+      by = {};
+      blocks.forEach(function (b) { var f = famOf(b.agent); by[f] = (by[f] || 0) + (totalTokens(b.tokens) || 1); });
+    }
+    renderLegend(by, basis);
+  }
+
+  function activeCollectors() { return state.collectors.filter(function (c) { return c.approved && !c.revoked; }); }
+  function renderFleet() {
+    var cols = activeCollectors();
+    var online = cols.filter(function (c) { return c.status === 'online'; }).length;
+    $('#nav-fleet-count').textContent = cols.length ? online + '/' + cols.length : '';
+    var box = clear($('#sidebar-machines'));
+    if (!cols.length) box.appendChild(h('span', { class: 'side-label' }, '연결된 기기 없음'));
+    cols.forEach(function (c) {
+      var s = STATUS[c.status] || STATUS.offline;
+      var text = collectorLabel(c) + (c.last_ip || c.os ? ' · ' + (c.last_ip || osLabel(c.os)) : '');
+      box.appendChild(h('button', { class: 'machine', type: 'button', style: { '--infra': collectorColor(c.color) }, title: text + ' · ' + s.label, onclick: function () { closeSidebar(); openDrawer(c.id); } },
+        h('span', { class: 'square', 'aria-hidden': 'true' }),
+        h('span', { class: 'truncate' }, text),
+        h('span', { class: 'dot', style: { background: s.color }, role: 'img', 'aria-label': s.label })));
+    });
+  }
+
+  // ---------------------------------------------------------------- collectors
+  function setCollectors(list) {
+    state.collectors = list;
+    fillCollectorSelects();
+    renderFleet();
+  }
   function loadCollectors() {
     return api('GET', '/collectors').then(function (r) {
-      state.collectors = asArray(r, 'collectors');
-      fillCollectorSelects();
+      setCollectors(asArray(r, 'collectors'));
       return state.collectors;
     });
   }
@@ -413,548 +675,632 @@
     return loadCollectors().catch(function () { return []; });
   }
   function fillCollectorSelects() {
+    var cols = activeCollectors();
     ['#cal-collector', '#j-collector', '#metric-collector', '#exp-collector'].forEach(function (sel) {
       var s = $(sel);
-      if (!s) return;
       var cur = s.value;
-      clear(s).appendChild(h('option', { value: '' }, '전체'));
-      state.collectors.filter(function (c) { return c.approved && !c.revoked; }).forEach(function (c) {
-        s.appendChild(h('option', { value: c.id }, collectorOptionLabel(c)));
-      });
+      clear(s).appendChild(h('option', { value: '' }, '모든 기기 (' + cols.length + ')'));
+      cols.forEach(function (c) { s.appendChild(h('option', { value: c.id }, collectorOptionLabel(c))); });
       s.value = cur;
+      if (s.selectedIndex < 0) s.value = '';
     });
   }
   function fillAgentSelects() {
-    ['#cal-agent', '#j-agent', '#metric-agent', '#exp-agent'].forEach(function (sel) {
+    ['#j-agent', '#metric-agent', '#exp-agent'].forEach(function (sel) {
       var s = $(sel);
-      if (!s) return;
-      clear(s).appendChild(h('option', { value: '' }, '전체'));
-      AGENTS.forEach(function (a) { s.appendChild(h('option', { value: a }, a)); });
+      clear(s).appendChild(h('option', { value: '' }, '모든 에이전트'));
+      AGENT_OPTIONS.forEach(function (a) { s.appendChild(h('option', { value: a[0] }, a[1])); });
+    });
+    var cal = clear($('#cal-agent'));
+    cal.appendChild(h('option', { value: '' }, '모든 에이전트'));
+    FAMILIES.forEach(function (f) { cal.appendChild(h('option', { value: f.id }, f.label)); });
+    var chips = clear($('#cal-agent-chips'));
+    FAMILIES.forEach(function (f) {
+      chips.appendChild(h('button', { class: 'chip ag-' + f.id, type: 'button', 'data-agent': f.id, 'aria-pressed': 'true', onclick: function () {
+        state.agentsOff[f.id] = !state.agentsOff[f.id];
+        syncAgentFilter();
+        renderCalendar();
+      } }, h('span', { class: 'dot', 'aria-hidden': 'true' }), f.label));
     });
   }
-
-  // ---------------------------------------------------------------- dashboard
-  function statusBadge(status, c) {
-    var s = STATUS[status] || { label: status || '알 수 없음', color: 'var(--muted)' };
-    var label = s.label;
-    if (c && status === 'delayed' && c.last_heartbeat_at) {
-      label += ' ' + Math.max(1, Math.floor((Date.now() / 1000 - c.last_heartbeat_at) / 60)) + '분';
-    }
-    if (c && status === 'offline' && c.last_heartbeat_at) label += ' · ' + fmtDateTime(c.last_heartbeat_at);
-    return h('span', { class: 'badge', style: { '--badge': s.color } }, label);
+  function enabledFamilies() { return FAMILIES.map(function (f) { return f.id; }).filter(function (id) { return !state.agentsOff[id]; }); }
+  function syncAgentFilter() {
+    var on = enabledFamilies();
+    $all('#cal-agent-chips .chip').forEach(function (c) { c.setAttribute('aria-pressed', String(!state.agentsOff[c.dataset.agent])); });
+    $('#cal-agent').value = on.length === 1 ? on[0] : '';
   }
-
-  function loadDashboard() {
-    return api('GET', '/dashboard').then(function (d) {
-      state.dashboard = d || {};
-      renderDashboard();
-    }).catch(function (e) {
-      if (e.message !== '로그인이 필요합니다') {
-        clear($('#collector-grid')).appendChild(h('div', { class: 'empty' }, '대시보드를 불러오지 못했습니다: ' + e.message));
-      }
-    });
-  }
-
-  function renderDashboard() {
-    var d = state.dashboard;
-    var bar = clear($('#status-bar'));
-    [
-      ['온라인', d.online_count, STATUS.online.color],
-      ['지연', d.delayed_count, STATUS.delayed.color],
-      ['오프라인', d.offline_count, STATUS.offline.color],
-      ['이상', d.error_count, STATUS.error.color],
-      ['승인대기', d.pending_count, STATUS.pending.color]
-    ].forEach(function (x) {
-      bar.appendChild(h('div', { class: 'stat' }, h('span', { class: 'dot', style: { background: x[2] } }), x[0], ' ', h('strong', null, String(x[1] || 0))));
-    });
-    bar.appendChild(h('div', { class: 'stat' }, '오늘 총 토큰 ', h('strong', null, fmtNum(totalTokens(d.today_tokens)))));
-    bar.appendChild(h('div', { class: 'stat' }, '비캐시 ', h('strong', null, fmtNum(nonCache(d.today_tokens)))));
-
-    var grid = clear($('#collector-grid'));
-    var cols = asArray(d.collectors);
-    state.collectors = cols.length ? cols : state.collectors;
-    fillCollectorSelects();
-    if (!cols.length) {
-      grid.appendChild(h('div', { class: 'empty' }, '등록된 기기가 없습니다. [페어링·기기] 탭에서 코드를 발급하세요.'));
-      return;
-    }
-    var outboxLimit = (state.settings && state.settings.outbox_alert_threshold) || 100;
-    cols.forEach(function (c) {
-      var agents = asArray(c.active_agents);
-      grid.appendChild(h('article', { class: 'card', style: { '--card-color': collectorColor(c.color) } },
-        h('div', { class: 'card-head' },
-          h('div', null,
-            h('div', { class: 'btn-row', style: { gap: '6px' } },
-              h('span', { class: 'infra-dot', style: { '--infra': collectorColor(c.color) } }),
-              h('div', { class: 'card-title' }, collectorLabel(c)),
-              c.last_ip ? h('span', { class: 'ip-tag' }, c.last_ip) : null),
-            h('div', { class: 'card-sub' }, [c.hostname, c.os && (c.os + '/' + c.arch), c.collector_version && ('v' + c.collector_version)].filter(Boolean).join(' · '))),
-          statusBadge(c.status, c)),
-        h('dl', { class: 'kv' },
-          h('dt', null, '하트비트'), h('dd', null, fmtAgo(c.last_heartbeat_at)),
-          h('dt', null, '마지막 수집'), h('dd', null, fmtAgo(c.last_ingest_at)),
-          h('dt', null, '오늘 토큰'), h('dd', null, fmtNum(totalTokens(c.today_tokens)) + ' (비캐시 ' + fmtNum(nonCache(c.today_tokens)) + ')'),
-          h('dt', null, 'outbox'), h('dd', { style: c.outbox_pending >= outboxLimit ? { color: 'var(--s-error)', 'font-weight': '600' } : null }, (c.outbox_pending || 0) + '건')),
-        c.last_error ? h('div', { class: 'small error' }, c.last_error) : null,
-        h('div', { class: 'chips' }, agents.length ? agents.map(function (a) {
-          return h('span', { class: 'chip', style: { '--chip': agentColor(a) } }, a);
-        }) : h('span', { class: 'muted small' }, '활성 에이전트 없음')),
-        h('div', { class: 'btn-row' }, h('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: function () { openDrawer(c.id); } }, '상세 · 이름 편집'))
-      ));
-    });
-  }
-
-  function openDrawer(id) {
-    var dr = $('#drawer'), body = clear($('#drawer-body'));
-    body.appendChild(h('p', { class: 'muted' }, '불러오는 중…'));
-    dr.hidden = false;
-    api('GET', '/collectors/' + encodeURIComponent(id)).then(function (c) {
-      c = (c && c.collector) || c;
-      $('#drawer-title').textContent = collectorLabel(c);
-      clear(body);
-      body.appendChild(h('div', { class: 'btn-row' },
-        infraPill(collectorLabel(c), c.color, c.last_ip),
-        statusBadge(c.status, c),
-        c.paused ? h('span', { class: 'badge', style: { '--badge': STATUS.paused.color } }, '일시중지') : null));
-      body.appendChild(h('dl', { class: 'kv', style: { margin: '12px 0' } },
-        h('dt', null, 'ID'), h('dd', { class: 'mono small' }, c.id),
-        h('dt', null, '최근 IP'), h('dd', { class: 'mono' }, c.last_ip || '-'),
-        h('dt', null, '호스트'), h('dd', null, c.hostname || '-'),
-        h('dt', null, 'OS'), h('dd', null, (c.os || '-') + ' / ' + (c.arch || '-')),
-        h('dt', null, '버전'), h('dd', null, c.collector_version || '-'),
-        h('dt', null, '등록'), h('dd', null, fmtDateTime(c.created_at))));
-      body.appendChild(h('div', { class: 'section', style: { 'margin-bottom': '12px' } },
-        h('h3', null, '인프라 이름 · 색상 변경'),
-        buildCollectorEditor(c, function () {
-          openDrawer(c.id);
-          loadCollectors().then(function () {
-            if (state.tab === 'dashboard') loadDashboard();
-            else if (state.tab === 'devices') renderDevices();
-            else if (state.tab === 'calendar') fetchBlocks();
-            else if (state.tab === 'journal') loadJournal();
-            else if (state.tab === 'analytics') loadMetrics();
-          }).catch(function () {});
-        })));
-      var rts = c.runtimes || {};
-      var names = RUNTIMES.slice();
-      Object.keys(rts).forEach(function (k) { if (names.indexOf(k) < 0) names.push(k); });
-      var g = h('div', { class: 'rt-grid' });
-      names.forEach(function (n) {
-        var r = rts[n];
-        var badge = !r ? h('span', { class: 'badge' }, '보고 없음')
-          : !r.installed ? h('span', { class: 'badge', style: { '--badge': STATUS.offline.color } }, '미설치')
-          : r.parse_errors > 0 || r.last_error ? h('span', { class: 'badge', style: { '--badge': STATUS.error.color } }, '파싱 오류 ' + (r.parse_errors || 0))
-          : h('span', { class: 'badge', style: { '--badge': STATUS.online.color } }, '정상');
-        g.appendChild(h('div', { class: 'rt', style: { 'border-left': '4px solid ' + agentColor(n) } },
-          h('div', { class: 'rt-head' }, h('strong', null, n), badge),
-          r ? h('div', { class: 'small muted' }, '세션 ' + (r.session_count || 0) + (r.mode ? ' · 모드 ' + r.mode : '')) : null,
-          r && r.last_error ? h('div', { class: 'small error' }, r.last_error) : null));
-      });
-      body.appendChild(h('h3', { class: 'small muted' }, '런타임'));
-      body.appendChild(g);
-    }).catch(function (e) {
-      clear(body).appendChild(h('p', { class: 'error' }, '불러오기 실패: ' + e.message));
-    });
-  }
-
-  // Historical navigation is optional: older servers may not provide this endpoint.
-  function loadHistory(view, force) {
-    var forceRefresh = force === true;
-    var box = $('#' + (view === 'calendar' ? 'cal' : 'journal') + '-history');
-    var path = view === 'calendar' ? '/activity-days?months=12' : '/activity-days?months=6';
-    if (!forceRefresh && state.historyRendered[view] === path && cacheGet(path, CACHE_TTL_HISTORY)) {
-      return;
-    }
-    if (!state.historyRendered[view]) box.hidden = true;
-    cachedGet(path, CACHE_TTL_HISTORY, { force: forceRefresh }).then(function (r) {
-      var days = asArray(r && r.days).filter(function (d) { return /^\d{4}-\d{2}-\d{2}$/.test(d.date); }).sort(function (a, b) { return a.date.localeCompare(b.date); });
-      if (!days.length) { box.hidden = true; return; }
-      clear(box);
-      var months = [];
-      days.forEach(function (d) { var m = d.date.slice(0, 7); if (months.indexOf(m) < 0) months.push(m); });
-      var select = h('select', { 'aria-label': '활동 월 선택' });
-      months.slice().reverse().forEach(function (m) { select.appendChild(h('option', { value: m }, m)); });
-      var heat = h('div', { class: 'history-heatmap', 'aria-label': '활동 일자' });
-      function navigate(date) {
-        if (view === 'journal') { $('#j-date').value = date; loadJournal(); }
-        else { state.calDate = new Date(date + 'T12:00:00'); updateRange(); fetchBlocks(); }
-      }
-      function renderDays() {
-        clear(heat);
-        days.filter(function (d) { return d.date.slice(0, 7) === select.value; }).forEach(function (d) {
-          var level = Math.min(4, Math.max(1, Math.ceil(Math.log2((d.events || 0) + 1))));
-          heat.appendChild(h('button', { class: 'history-day level-' + level, type: 'button', title: d.date + ' · ' + d.events + '개 이벤트', 'aria-label': d.date + ' 활동 보기', onclick: function () { navigate(d.date); } }, d.date.slice(8)));
-        });
-      }
-      select.addEventListener('change', function () { renderDays(); var first = days.filter(function (d) { return d.date.slice(0, 7) === select.value; })[0]; if (first) navigate(first.date); });
-      box.appendChild(h('span', { class: 'small' }, '기록 기간: ' + days[0].date + ' ~ ' + days[days.length - 1].date + ' · 총 ' + days.length + '일 활동'));
-      box.appendChild(select); box.appendChild(heat); renderDays(); box.hidden = false;
-      state.historyRendered[view] = path;
-    }).catch(function () { box.hidden = true; });
+  function setOnlyAgent(fam) {
+    state.agentsOff = {};
+    if (fam) FAMILIES.forEach(function (f) { if (f.id !== fam) state.agentsOff[f.id] = true; });
+    syncAgentFilter();
+    renderCalendar();
   }
 
   // ---------------------------------------------------------------- calendar
-  function weekRange(base) {
-    var d = new Date(base || Date.now()), day = (d.getDay() + 6) % 7;
-    var start = new Date(d.getFullYear(), d.getMonth(), d.getDate() - day);
-    return {start:start, end:new Date(start.getFullYear(), start.getMonth(), start.getDate()+7)};
+  function calRange() {
+    if (state.calView === 'month') return { from: monthStart(state.date), to: monthEnd(state.date) };
+    var from = weekStart(state.date);
+    return { from: from, to: shiftISO(from, 6) };
   }
-  function updateRange() {
-    var d = state.calDate || (state.calDate = new Date());
-    state.calRange = state.calView === 'month' ? {start:new Date(d.getFullYear(),d.getMonth(),1),end:new Date(d.getFullYear(),d.getMonth()+1,1)} : weekRange(d);
-    $('#cal-mode').textContent = state.calView === 'month' ? d.getFullYear() + '. ' + (d.getMonth()+1) : fmtDay(state.calRange.start) + ' – ' + fmtDay(new Date(state.calRange.end-1));
-    $all('.cal-view').forEach(function(b) { b.setAttribute('aria-pressed', String(b.dataset.view === state.calView)); });
-    $('.cal-side').hidden = state.calView === 'month';
-  }
-  function initCalendar() {
-    if (!state.calInit) { state.calInit = true; $('#cal-gap').value = (state.settings && state.settings.idle_gap_minutes) || 15; $('#cal-gap-out').textContent = $('#cal-gap').value + '분'; }
-    state.calView = state.calView || 'month'; updateRange(); fetchBlocks();
-  }
-
-  function calFilters() {
-    return {
-      collector: $('#cal-collector').value,
-      agent: $('#cal-agent').value,
-      project: $('#cal-project').value.trim(),
-      idle_gap: $('#cal-gap').value
-    };
-  }
-
-  function applyBlocks(r, isSummary) {
-    state.blocks = r || {};
-    indexBlocks(asArray(state.blocks.blocks), isSummary);
-    renderCalendarData();
-  }
-
-  function fetchBlocks(force) {
-    var forceRefresh = force === true;
-    if (!state.calRange) state.calRange = weekRange();
-    var f = calFilters();
-    var seq = ++state.calSeq;
-    var isSummary = state.calView === 'month';
-    var params = {
-      from: Math.floor(state.calRange.start.getTime() / 1000),
-      to: Math.floor(state.calRange.end.getTime() / 1000),
-      idle_gap: f.idle_gap, collector: f.collector, agent: f.agent, project: f.project
-    };
-    if (isSummary) params.summary_only = 1;
-    var path = '/blocks' + qs(params);
-    return cachedGet(path, CACHE_TTL_DATA, {
-      force: forceRefresh,
-      onRefresh: function (fresh) {
-        if (seq === state.calSeq && state.tab === 'calendar') applyBlocks(fresh, isSummary);
-      }
-    }).then(function (r) {
-      if (seq !== state.calSeq) return; // stale response
-      applyBlocks(r, isSummary);
-    }).catch(function (e) {
-      if (seq === state.calSeq) toast('블록 조회 실패: ' + e.message, true);
-    });
-  }
-
   function indexBlocks(list, isSummary) {
     list.forEach(function (b) {
-      if (isSummary && state.blockIndex[b.block_id] && !state.blockIndex[b.block_id]._summaryOnly) return;
+      var prev = state.blockIndex[b.block_id];
+      // Summary records never overwrite full records.
+      if (isSummary && prev && !prev._summaryOnly) return;
       if (isSummary) b._summaryOnly = true;
       state.blockIndex[b.block_id] = b;
     });
   }
-
-  function hasAnomaly(b) { return asArray(b.anomalies).length > 0; }
-
-  function renderCalendarData() {
-    var blocks = asArray(state.blocks.blocks), root = clear($('#calendar')); $('#calendar').hidden = false; $('#timeline-fallback').hidden = true;
-    var summary = clear($('#month-summary')); summary.hidden = state.calView !== 'month';
-    if (state.calView === 'month') {
-      var total = blocks.reduce(function(n,b){return n+(b.duration_sec||0);},0), projects = {};
-      blocks.forEach(function(b){if(b.project) projects[b.project]=(projects[b.project]||0)+1;});
-      var counts = {}, infraMap = {};
-      blocks.forEach(function (b) {
-        counts[b.agent] = (counts[b.agent] || 0) + 1;
-        var cid = b.collector_id || b.collector_name || 'unknown';
-        if (!infraMap[cid]) infraMap[cid] = { id: b.collector_id, name: b.collector_name || b.collector_id, color: b.collector_color, ip: b.collector_ip, blocks: 0, sec: 0 };
-        infraMap[cid].blocks++;
-        infraMap[cid].sec += (b.duration_sec || 0);
-      });
-      var kpis = [['총 활성 시간', fmtDur(total)], ['작업 블록', blocks.length], ['일반 / 캐시 토큰', fmtNum(nonCache(state.blocks.total_tokens)) + ' / ' + fmtNum((state.blocks.total_tokens || {}).cache_read)], ['이상 징후', blocks.filter(hasAnomaly).length], ['에이전트 비중', Object.keys(counts).map(function (k) { return k + ' ' + counts[k]; }).join(' · ') || '—']];
-      summary.appendChild(h('div', { class: 'metric-kpis' }, kpis.map(function (x) { return h('div', { class: 'panel kpi' }, h('span', { class: 'muted' }, x[0]), h('strong', null, x[1])); })));
-      var share = h('div', { class: 'share-bar' });
-      Object.keys(counts).forEach(function (a) { share.appendChild(h('span', { title: a + ' ' + counts[a], style: { width: (blocks.length ? (100 * counts[a] / blocks.length) : 0) + '%', background: agentColor(a) } })); });
-      summary.firstChild.lastChild.appendChild(share);
-      var infraKeys = Object.keys(infraMap).sort(function (a, b) { return infraMap[b].sec - infraMap[a].sec; });
-      summary.appendChild(h('div', { class: 'panel' },
-        h('h2', null, '이번 달 에이전트 작업 요약'),
-        h('p', { class: 'small muted', style: { margin: '0 0 8px' } }, blocks.length + '개 블록 · 주요 프로젝트: ' + (Object.keys(projects).sort(function (a, b) { return projects[b] - projects[a]; }).slice(0, 5).join(', ') || '없음')),
-        infraKeys.length ? h('div', { class: 'infra-summary-list' }, infraKeys.map(function (k) {
-          var m = infraMap[k];
-          return infraPill(m.name, m.color, m.ip, {
-            extra: m.blocks + '블록 · ' + fmtDur(m.sec),
-            title: '클릭하여 ' + m.name + ' 필터',
-            onclick: function () { $('#cal-collector').value = $('#cal-collector').value === m.id ? '' : (m.id || ''); fetchBlocks(); }
-          });
-        })) : null));
-      var grid = h('div', { class: 'month-grid' }); ['월', '화', '수', '목', '금', '토', '일'].forEach(function (x) { grid.appendChild(h('div', { class: 'month-head' }, x)); });
-      var first = state.calRange.start, offset = (first.getDay() + 6) % 7; for (var i = 0; i < offset; i++) grid.appendChild(h('div', { class: 'month-empty' }));
-      var daysInMonth = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
-      var todayStr = todayISO();
-      for (var day = 1; day <= daysInMonth; day++) {
-        (function (n) {
-          var start = new Date(first.getFullYear(), first.getMonth(), n), end = new Date(first.getFullYear(), first.getMonth(), n + 1);
-          var items = blocks.filter(function (b) { return b.start_ts * 1000 >= start && b.start_ts * 1000 < end; });
-          var agents = Array.from(new Set(items.map(function (b) { return b.agent; })));
-          var dayInfras = {};
-          items.forEach(function (b) {
-            var k = b.collector_id || b.collector_name;
-            if (!dayInfras[k]) dayInfras[k] = { name: b.collector_name || b.collector_id, color: b.collector_color, ip: b.collector_ip };
-          });
-          var iso = localISO(start);
-          grid.appendChild(h('button', { class: 'month-day' + (iso === todayStr ? ' is-today' : ''), type: 'button', onclick: function () { $('#j-date').value = iso; setTab('journal', true); } },
-            h('div', { class: 'month-day-head' }, h('strong', null, n), items.length ? h('span', { class: 'small muted mono' }, items.length + '건') : null),
-            h('div', { class: 'dots' }, agents.map(function (a) { return h('span', { class: 'dot', style: { background: agentColor(a) }, title: a }); })),
-            Object.keys(dayInfras).length ? h('div', { class: 'infra-mini-list' }, Object.keys(dayInfras).slice(0, 2).map(function (k) {
-              var inf = dayInfras[k];
-              return h('span', { class: 'infra-mini', style: { '--infra': collectorColor(inf.color) }, title: inf.name + (inf.ip ? ' (' + inf.ip + ')' : '') },
-                h('span', { class: 'infra-dot' }), inf.name);
-            }).concat(Object.keys(dayInfras).length > 2 ? [h('span', { class: 'infra-mini' }, '+' + (Object.keys(dayInfras).length - 2))] : [])) : null,
-            h('span', { class: 'small muted' }, items.length ? fmtDur(items.reduce(function (v, b) { return v + (b.duration_sec || 0); }, 0)) + ' · ' + fmtNum(items.reduce(function (v, b) { return v + totalTokens(b.tokens); }, 0)) + ' tok' : ' ')));
-        })(day);
-      }
-      root.appendChild(grid);
-    } else renderWeek(root,blocks);
-    renderCalSide(state.blocks);
-  }
-  function localISO(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
-  function renderWeek(root,blocks){
-    var wrap=h('div',{class:'week-scroll'}), grid=h('div',{class:'week-grid'}); grid.appendChild(h('div',{class:'week-header'},'시간'));
-    for(var d=0;d<7;d++){var date=new Date(state.calRange.start); date.setDate(date.getDate()+d); grid.appendChild(h('div',{class:'week-header'},fmtDay(date)));}
-    var hours=h('div',{class:'week-hours'}); for(var n=0;n<24;n++)hours.appendChild(h('div',null,String(n).padStart(2,'0')+':00')); grid.appendChild(hours);
-    for(var col=0;col<7;col++){(function(c){var day=new Date(state.calRange.start);day.setDate(day.getDate()+c);var end=new Date(day);end.setDate(end.getDate()+1);var lane=h('div',{class:'week-lane'});var items=blocks.filter(function(b){return b.start_ts*1000<end && b.end_ts*1000>=day;}).sort(function(a,b){return a.start_ts-b.start_ts;}); var groups=[]; items.forEach(function(b){var last=groups[groups.length-1];if(!last || b.start_ts>=last.end){last={end:b.end_ts,items:[]};groups.push(last);}last.end=Math.max(last.end,b.end_ts);last.items.push(b);}); groups.forEach(function(g){var ends=[]; g.items.forEach(function(b){var slot=ends.findIndex(function(e){return e<=b.start_ts;});if(slot<0)slot=ends.length;ends[slot]=b.end_ts;b._slot=slot;});g.items.forEach(function(b){var start=Math.max(b.start_ts*1000,day.getTime()),stop=Math.min(Math.max(b.end_ts*1000,start+300000),end.getTime());lane.appendChild(h('button',{class:'week-block',type:'button',style:{top:((start-day)/86400000*100)+'%',height:Math.max((stop-start)/86400000*100,0.4)+'%',left:(b._slot/ends.length*100)+'%',width:(100/ends.length)+'%','--item':agentColor(b.agent)},onclick:function(){openBlock(b.block_id);},title:(b.title||b.project||b.agent)+' · '+(b.collector_name||b.collector_id)+(b.collector_ip?' ('+b.collector_ip+')':'')+' · '+fmtTime(b.start_ts)},h('div',{class:'week-block-head'},h('span',{class:'infra-dot',style:{'--infra':collectorColor(b.collector_color)}}),h('strong',null,b.agent+' · '+(b.collector_name||b.collector_id))),b.collector_ip?h('span',{class:'mono muted'},b.collector_ip):null,h('span',null,b.project||''),h('span',null,b.title||''),h('span',null,fmtTime(b.start_ts)+'–'+fmtTime(b.end_ts))));});});grid.appendChild(lane);})(col);} wrap.appendChild(grid);root.appendChild(wrap);
+  function calBlocks() {
+    return asArray(state.calData && state.calData.blocks).filter(function (b) { return !state.agentsOff[famOf(b.agent)]; });
   }
 
-  function renderCalSide(r) {
-    var box = clear($('#cal-token-summary'));
-    var by = r.tokens_by_agent || {};
-    var keys = Object.keys(by).sort(function (a, b) { return totalTokens(by[b]) - totalTokens(by[a]); });
-    var max = keys.length ? totalTokens(by[keys[0]]) : 0;
-    if (!keys.length) box.appendChild(h('p', { class: 'muted small' }, '데이터 없음'));
-    keys.forEach(function (a) {
-      var t = totalTokens(by[a]);
-      box.appendChild(h('div', { class: 'token-row' },
-        h('span', { class: 'chip', style: { '--chip': agentColor(a) } }, a),
-        h('div', { class: 'token-bar' }, h('span', { style: { width: (max ? (t / max * 100) : 0) + '%', '--bar': agentColor(a) } })),
-        h('span', { class: 'small', title: '비캐시 ' + fmtNum(nonCache(by[a])) }, fmtNum(t))));
-    });
-    if (r.total_tokens) box.appendChild(h('p', { class: 'small muted' }, '합계 ' + fmtNum(totalTokens(r.total_tokens)) + ' · 비캐시 ' + fmtNum(nonCache(r.total_tokens))));
-
-    var weekBlocks = asArray(r.blocks), machines = {};
-    weekBlocks.forEach(function (b) {
-      var k = b.collector_id || b.collector_name || 'unknown';
-      if (!machines[k]) machines[k] = { id: b.collector_id, name: b.collector_name || b.collector_id, color: b.collector_color, ip: b.collector_ip, count: 0, sec: 0 };
-      machines[k].count++;
-      machines[k].sec += (b.duration_sec || 0);
-    });
-    box.appendChild(h('h2', { style: { 'margin-top': '14px' } }, '이번 주 작업 요약'));
-    box.appendChild(h('p', { class: 'small muted' }, weekBlocks.length + '개 블록 · 활성 ' + fmtDur(weekBlocks.reduce(function (n, b) { return n + (b.duration_sec || 0); }, 0))));
-    box.appendChild(h('h2', { style: { 'margin-top': '14px' } }, '인프라별 실행 내역'));
-    var mKeys = Object.keys(machines).sort(function (a, b) { return machines[b].sec - machines[a].sec; });
-    if (!mKeys.length) {
-      box.appendChild(h('p', { class: 'small muted' }, '데이터 없음'));
-    } else {
-      box.appendChild(h('div', { class: 'infra-summary-list' }, mKeys.map(function (k) {
-        var m = machines[k];
-        return infraPill(m.name, m.color, m.ip, {
-          extra: m.count + '건 · ' + fmtDur(m.sec),
-          onclick: function () { $('#cal-collector').value = $('#cal-collector').value === m.id ? '' : (m.id || ''); fetchBlocks(); }
-        });
-      })));
+  function loadCalendar(force) {
+    var month = state.calView === 'month';
+    var range = calRange();
+    var params = {
+      from: range.from, to: range.to,
+      idle_gap: $('#cal-gap').value,
+      collector: $('#cal-collector').value,
+      project: $('#cal-project').value.trim()
+    };
+    if (month) params.summary_only = 1;
+    var path = '/blocks' + qs(params);
+    var seq = ++state.calSeq;
+    $('#month-view').hidden = !month;
+    $('#week-view').hidden = month;
+    $all('#cal-filters .month-only').forEach(function (el) { el.hidden = !month; });
+    $all('#cal-filters .week-only').forEach(function (el) { el.hidden = month; });
+    function apply(r) {
+      if (seq !== state.calSeq) return;
+      state.calData = r || {};
+      state.calDataKey = state.calView + ':' + range.from;
+      indexBlocks(asArray(state.calData.blocks), month);
+      indexBlocks(asArray(state.calData.anomalies), month);
+      renderCalendar();
     }
-    var ul = clear($('#cal-anomalies'));
-    var an = asArray(r.anomalies);
-    if (!an.length) an = asArray(r.blocks).filter(hasAnomaly);
-    indexBlocks(an, state.calView === 'month');
-    if (!an.length) { ul.appendChild(h('li', { class: 'muted', style: { background: 'none', cursor: 'default' } }, '특이사항 없음')); return; }
-    an.forEach(function (b) {
-      ul.appendChild(h('li', { tabindex: '0', role: 'button', onclick: function () { openBlock(b.block_id); },
-        onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openBlock(b.block_id); } } },
-        h('strong', null, fmtDateTime(b.start_ts) + ' ' + b.agent), h('br'),
-        asArray(b.anomalies).map(function (a) { return a.label || a.code; }).join(', ')));
+    var view = $(month ? '#month-view' : '#week-view');
+    // Never show another period's data under the new heading while loading.
+    if (state.calDataKey !== state.calView + ':' + range.from) {
+      state.calData = {};
+      if (!cacheGet(path, CACHE_TTL_DATA)) {
+        view.style.setProperty('opacity', '.5');
+        renderCalendar();
+      }
+    }
+    return cachedGet(path, CACHE_TTL_DATA, {
+      force: force === true,
+      onRefresh: function (fresh) { if (state.tab === 'calendar') apply(fresh); }
+    }).then(apply).catch(function (e) {
+      if (seq !== state.calSeq) return;
+      renderCalendar();
+      if (!isAuthError(e)) toast('블록 조회 실패: ' + e.message, true);
+    }).then(function () { if (seq === state.calSeq) view.style.removeProperty('opacity'); });
+  }
+
+  function renderCalendar() {
+    if (!state.calData) return;
+    var blocks = calBlocks();
+    var projects = uniq(asArray(state.calData.blocks).map(function (b) { return b.project; })).sort();
+    var list = clear($('#cal-project-list'));
+    projects.forEach(function (p) { list.appendChild(h('option', { value: p })); });
+    if (state.tab === 'calendar') legendFromBlocks(asArray(state.calData.blocks), state.calView === 'month' ? '이번 달' : '이번 주');
+    if (state.calView === 'month') renderMonth(blocks);
+    else renderWeek(blocks);
+  }
+
+  function kpiCard(title, iconName, iconClass, valueNodes, extra) {
+    return h('article', { class: 'kpi' },
+      h('header', null, h('h2', null, title), h('span', { class: 'icon ' + (iconClass || ''), 'aria-hidden': 'true' }, iconName)),
+      h('div', { class: 'kpi-line' }, valueNodes),
+      extra || null);
+  }
+  function kpiValue(text, cls) { return h('p', { class: 'kpi-value ' + (cls || '') }, text); }
+  function mono(text, cls) { return h('span', { class: 'mono ' + (cls || 'muted') }, text); }
+
+  function renderMonthKpis(blocks) {
+    var box = clear($('#month-kpis'));
+    var sec = duration(blocks);
+    var tokens = tokensOf(blocks);
+    var activeDays = uniq(blocks.map(function (b) { return dayOf(b.start_ts); })).length;
+    var anomalies = {};
+    var anomalyBlocks = blocks.filter(hasAnomaly);
+    anomalyBlocks.forEach(function (b) { asArray(b.anomalies).forEach(function (a) { var k = a.label || a.code; anomalies[k] = (anomalies[k] || 0) + 1; }); });
+    var breakdown = Object.keys(anomalies).sort(function (a, b) { return anomalies[b] - anomalies[a]; }).slice(0, 2).map(function (k) { return k + ' ' + anomalies[k]; }).join(' · ');
+    var mix = agentRollup(blocks).sort(function (a, b) { return b.sec - a.sec; });
+    function share(g) { return sec ? Math.round(g.sec / sec * 100) : 0; }
+
+    box.appendChild(kpiCard('총 활성 시간', 'schedule', '', [kpiValue(fmtHours(sec)), mono(activeDays + '일 활성', 'accent-codex')]));
+    box.appendChild(kpiCard('작업 블록', 'view_timeline', '', [kpiValue(fmtCount(blocks.length) + '개'), mono('일평균 ' + (activeDays ? (blocks.length / activeDays).toFixed(1) : '0'))]));
+    box.appendChild(kpiCard('일반 vs 캐시 토큰', 'token', '', [kpiValue(fmtNum(nonCache(tokens)) + ' / ' + fmtNum(tokens.cache_read), 'md'), mono(pct(cacheRate(tokens)), 'accent-antigravity')]));
+    box.appendChild(kpiCard('이상 징후', 'warning', 'accent-error', [kpiValue(anomalyBlocks.length + '건', anomalyBlocks.length ? 'is-error' : ''), mono(breakdown || '감지 없음')]));
+    box.appendChild(kpiCard('에이전트 비중', 'donut_small', '', [
+      h('div', { class: 'mix-bar', role: 'img', 'aria-label': mix.map(function (g) { return famLabel(g.fam) + ' ' + share(g) + '%'; }).join(', ') || '데이터 없음' },
+        mix.map(function (g) { return h('span', { class: 'ag-' + g.fam, title: famLabel(g.fam) + ' ' + share(g) + '%', style: { width: share(g) + '%' } }); }))
+    ], h('div', { class: 'row between mono muted' }, mix.length ? mix.slice(0, 2).map(function (g) { return h('span', null, famLabel(g.fam) + ' ' + share(g) + '%'); }) : '데이터 없음')));
+  }
+
+  function renderMonthCell(iso, items) {
+    var today = iso === todayISO();
+    var n = Number(iso.slice(8));
+    var families = agentRollup(items);
+    var infra = infraRollup(items);
+    var sec = duration(items), total = totalTokens(tokensOf(items));
+    return h('button', { class: 'month-cell' + (today ? ' today' : ''), type: 'button', 'aria-label': dayLabel(iso) + (items.length ? ' · ' + items.length + '개 블록 · ' + fmtDur(sec) : ' · 기록 없음'), onclick: function () { openDay(iso); } },
+      h('span', { class: 'row between' },
+        h('span', { class: 'day-num' }, n, today ? h('span', { class: 'today-label' }, ' · 오늘') : null),
+        items.some(hasAnomaly) ? h('span', { class: 'dot dot-error', title: '이상 징후 감지' }) : null),
+      items.length ? [
+        h('span', { class: 'agent-pills' }, families.map(function (g) {
+          return h('span', { class: 'agent-pill ag-' + g.fam }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'agent-label' }, famLabel(g.fam)));
+        })),
+        h('span', { class: 'cell-infra' }, infra.slice(0, 2).map(function (m) {
+          return h('span', { style: { '--infra': collectorColor(m.color) }, title: infraText(m) }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, infraText(m)));
+        }), infra.length > 2 ? h('span', null, '+' + (infra.length - 2) + '개 기기') : null),
+        h('span', { class: 'cell-foot mono' }, h('span', null, fmtDur(sec)), h('span', null, fmtNum(total))),
+        h('span', { class: 'cell-compact mono' }, fmtH(sec))
+      ] : h('span', { class: 'cell-none' }, '기록 없음'));
+  }
+
+  function renderMonth(blocks) {
+    renderMonthKpis(blocks);
+    var first = monthStart(state.date), last = monthEnd(state.date);
+    var byDay = {};
+    blocks.forEach(function (b) { var d = dayOf(b.start_ts); (byDay[d] || (byDay[d] = [])).push(b); });
+    var grid = h('div', { class: 'month-grid' });
+    var lead = weekdayOf(first), count = Number(last.slice(8)), cells = Math.ceil((lead + count) / 7) * 7;
+    for (var i = 0; i < cells; i++) {
+      var iso = shiftISO(first, i - lead);
+      if (iso < first || iso > last) {
+        grid.appendChild(h('div', { class: 'month-cell outside' }, h('span', { class: 'day-num' }, Number(iso.slice(5, 7)) + '/' + Number(iso.slice(8)))));
+      } else {
+        grid.appendChild(renderMonthCell(iso, byDay[iso] || []));
+      }
+    }
+    var card = clear($('#month-calendar'));
+    card.setAttribute('aria-label', monthLabel(first) + ' 캘린더');
+    card.appendChild(h('div', { class: 'month-weekdays' }, WEEKDAYS.map(function (d) { return h('span', null, d); })));
+    card.appendChild(grid);
+
+    var box = clear($('#month-agents'));
+    var groups = agentRollup(blocks);
+    if (!groups.length) box.appendChild(empty('이번 달 작업 기록이 없습니다.'));
+    groups.forEach(function (g) {
+      box.appendChild(h('article', { class: 'work-card' },
+        h('div', { class: 'stack-sm' },
+          h('header', { class: 'row between gap-sm' }, agentBadge(g.fam), mono(fmtHours(g.sec) + ' · ' + g.items.length + '블록')),
+          h('p', null, workDigest(g.items, 4))),
+        h('footer', null, infraRollup(g.items).map(function (m) {
+          return infraTag(m.name, m.color, m.ip, function () {
+            var sel = $('#cal-collector');
+            sel.value = sel.value === m.id ? '' : m.id;
+            loadCalendar();
+          });
+        }))));
     });
   }
 
-  // ---------------------------------------------------------------- block modal
-  function oneLine(b) {
-    var host = (b.collector_name || b.collector_id) + (b.collector_ip ? ' (' + b.collector_ip + ')' : '');
-    var parts = [b.agent + ' @ ' + host, fmtTime(b.start_ts) + '~' + fmtTime(b.end_ts), fmtDur(b.duration_sec)];
-    if (b.project) parts.push(b.project);
-    parts.push(fmtNum(totalTokens(b.tokens)) + ' tok');
-    return parts.join(' · ');
+  /** Splits blocks into one day column and assigns side-by-side lanes. */
+  function dayLayout(blocks, iso) {
+    var minSpan = MIN_BLOCK_PX / HOUR_PX * 60;
+    var segs = [];
+    blocks.forEach(function (b) {
+      var s = tzParts(b.start_ts), e = tzParts(Math.max(b.end_ts, b.start_ts + 60));
+      if (s.date > iso || e.date < iso) return;
+      var start = s.date < iso ? 0 : s.hour * 60 + s.minute;
+      var end = e.date > iso ? 1440 : e.hour * 60 + e.minute;
+      if (end <= start && s.date < iso) return;
+      var visEnd = Math.max(end, start + minSpan);
+      if (visEnd > 1440) { start = Math.min(start, 1440 - minSpan); visEnd = 1440; }
+      segs.push({ block: b, start: start, end: visEnd });
+    });
+    segs.sort(function (a, b) { return a.start - b.start || b.end - a.end; });
+    var cluster = [], clusterEnd = -1, laneEnds = [];
+    function flush() { cluster.forEach(function (x) { x.lanes = laneEnds.length; }); cluster = []; laneEnds = []; }
+    segs.forEach(function (seg) {
+      if (seg.start >= clusterEnd) flush();
+      var lane = 0;
+      while (lane < laneEnds.length && laneEnds[lane] > seg.start) lane++;
+      laneEnds[lane] = seg.end;
+      seg.lane = lane;
+      cluster.push(seg);
+      clusterEnd = Math.max(clusterEnd, seg.end);
+    });
+    flush();
+    return segs;
+  }
+
+  function weekBlock(seg) {
+    var b = seg.block;
+    var width = 100 / seg.lanes;
+    var machine = infraName(b) + (b.collector_ip ? ' · ' + b.collector_ip : '');
+    var title = b.title || b.project || agentLabel(b.agent);
+    var tip = title + ' · ' + agentLabel(b.agent) + ' · ' + machine + ' · ' + fmtTime(b.start_ts) + '–' + fmtTime(b.end_ts) + (hasAnomaly(b) ? ' · ' + anomalyText(b) : '');
+    return h('button', {
+      class: 'week-block ' + agClass(b.agent), type: 'button', title: tip, 'aria-label': tip,
+      style: {
+        top: (seg.start / 60 * HOUR_PX) + 'px',
+        height: Math.max(MIN_BLOCK_PX, (seg.end - seg.start) / 60 * HOUR_PX - 2) + 'px',
+        left: 'calc(' + (seg.lane * width) + '% + 2px)',
+        width: 'calc(' + width + '% - 4px)'
+      },
+      onclick: function () { openBlock(b.block_id); }
+    },
+      h('span', { class: 'bar', 'aria-hidden': 'true' }),
+      h('span', { class: 'content' },
+        h('span', { class: 'stack-xs' },
+          h('span', { class: 'meta' }, h('span', null, machine), hasAnomaly(b) ? h('span', { class: 'dot dot-sm dot-error' }) : null),
+          h('span', { class: 'title' }, title)),
+        h('span', { class: 'meta' }, h('span', null, seg.lanes === 1 ? b.project || '' : ''), h('span', null, fmtNum(totalTokens(b.tokens))))));
+  }
+
+  function renderWeek(blocks) {
+    var from = weekStart(state.date), today = todayISO();
+    var scroll = $('#week-scroll');
+    var keepTop = scroll.scrollTop;
+    var offset = '';
+    try {
+      offset = new Intl.DateTimeFormat('ko-KR', { timeZone: tz(), timeZoneName: 'short' }).formatToParts(new Date()).filter(function (p) { return p.type === 'timeZoneName'; })[0].value;
+    } catch (e) {}
+    var head = h('div', { class: 'week-head' }, h('div', { class: 'tz', title: tz() }, tz() === 'Asia/Seoul' ? 'KST' : offset));
+    var body = h('div', { class: 'week-body' }, h('div', { class: 'week-hours' }, Array.from({ length: 24 }, function (_, i) { return h('div', null, pad2(i) + ':00'); })));
+    var earliest = null;
+    for (var i = 0; i < 7; i++) {
+      (function (iso) {
+        var isToday = iso === today;
+        head.appendChild(h('button', { class: isToday ? 'today' : null, type: 'button', title: dayLabel(iso) + ' 일지 보기', onclick: function () { openDay(iso); } },
+          h('span', null, WEEKDAYS[weekdayOf(iso)] + (isToday ? ' · 오늘' : '')), h('span', { class: 'mono' }, mmdd(iso))));
+        var segs = dayLayout(blocks, iso);
+        if (segs.length && (earliest === null || segs[0].start < earliest)) earliest = segs[0].start;
+        body.appendChild(h('div', { class: 'week-col' + (isToday ? ' today' : '') }, segs.map(weekBlock)));
+      })(shiftISO(from, i));
+    }
+    clear(scroll).appendChild(h('div', { class: 'week-canvas' }, head, body));
+    renderRail(blocks);
+    // Scroll once per week to the first activity; refreshes keep the position.
+    if (state.weekScrolled !== from && earliest !== null) {
+      state.weekScrolled = from;
+      var top = Math.max(0, Math.floor(earliest / 60) * HOUR_PX);
+      requestAnimationFrame(function () { scroll.scrollTo({ top: top, behavior: reducedMotion() ? 'auto' : 'smooth' }); });
+    } else {
+      scroll.scrollTop = state.weekScrolled === from ? keepTop : 8 * HOUR_PX;
+    }
+  }
+  function reducedMotion() { return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches; }
+
+  function renderRail(blocks) {
+    var groups = agentRollup(blocks);
+    $('#cal-token-total').textContent = '총 ' + fmtNum(totalTokens(tokensOf(blocks)));
+    var tokenBox = clear($('#cal-token-summary'));
+    var workBox = clear($('#cal-work-summary'));
+    if (!groups.length) {
+      tokenBox.appendChild(h('p', { class: 'body-sm muted' }, '데이터 없음'));
+      workBox.appendChild(h('p', { class: 'body-sm muted' }, '데이터 없음'));
+    }
+    groups.slice().sort(function (a, b) { return totalTokens(b.tokens) - totalTokens(a.tokens); }).forEach(function (g) {
+      tokenBox.appendChild(h('div', { class: 'rail-card ag-' + g.fam },
+        h('div', { class: 'row between' },
+          h('span', { class: 'row gap-sm label-md' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), famLabel(g.fam)),
+          h('span', { class: 'mono' }, fmtNum(totalTokens(g.tokens)))),
+        h('div', { class: 'row between mono muted' }, h('span', null, '일반 ' + fmtNum(nonCache(g.tokens))), h('span', null, '캐시 ' + fmtNum(g.tokens.cache_read)))));
+    });
+    groups.forEach(function (g) {
+      workBox.appendChild(h('div', { class: 'rail-card' },
+        h('div', { class: 'row between gap-sm' },
+          h('span', { class: 'label-md' }, famLabel(g.fam)),
+          h('span', { class: 'mono muted truncate' }, infraRollup(g.items).map(infraText).join(', '))),
+        h('p', null, workDigest(g.items, 3))));
+    });
+
+    var infraBox = clear($('#cal-infra'));
+    var infra = infraRollup(blocks);
+    if (!infra.length) infraBox.appendChild(h('p', { class: 'body-sm muted' }, '데이터 없음'));
+    infra.forEach(function (m) {
+      var selected = $('#cal-collector').value === m.id;
+      infraBox.appendChild(h('button', { class: 'infra-line', type: 'button', style: { '--infra': collectorColor(m.color) }, 'aria-pressed': String(selected), onclick: function () {
+        $('#cal-collector').value = selected ? '' : m.id;
+        loadCalendar();
+      } },
+        h('span', null, h('span', { class: 'dot dot-sm', 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, m.name), m.ip ? h('span', { class: 'badge-mono' }, m.ip) : null),
+        h('span', null, fmtH(m.sec) + ' · ' + fmtNum(totalTokens(m.tokens)))));
+    });
+
+    var anomalies = blocks.filter(hasAnomaly).sort(function (a, b) { return b.start_ts - a.start_ts; });
+    var count = $('#cal-anomaly-count');
+    count.textContent = anomalies.length + '건';
+    count.hidden = !anomalies.length;
+    var box = clear($('#cal-anomalies'));
+    if (!anomalies.length) box.appendChild(h('p', { class: 'body-sm muted' }, '이상 징후 없음'));
+    anomalies.forEach(function (b) {
+      box.appendChild(h('button', { class: 'rail-card', type: 'button', onclick: function () { openBlock(b.block_id); } },
+        h('div', { class: 'row between gap-sm' }, h('span', { class: 'label-md accent-error' }, anomalyText(b)), h('span', { class: 'mono muted' }, fmtDateTime(b.start_ts))),
+        h('p', null, [infraName(b), agentLabel(b.agent), b.title || b.project].filter(Boolean).join(' · '))));
+    });
+  }
+
+  // ---------------------------------------------------------------- slide-overs
+  function openOverlay(id) {
+    var el = $('#' + id);
+    if (el.hidden) state.returnFocus = document.activeElement;
+    el.hidden = false;
+  }
+  function closeOverlay(id) {
+    var el = $('#' + id);
+    if (el.hidden) return;
+    el.hidden = true;
+    if (id === 'block-modal') state.openBlockId = '';
+    var back = state.returnFocus;
+    if (back && back.isConnected) back.focus();
+  }
+  function trapFocus(e) {
+    var open = ['login-modal', 'export-modal', 'block-modal', 'drawer'].map(function (id) { return $('#' + id); }).filter(function (el) { return !el.hidden; })[0];
+    if (!open) return;
+    var items = $all('button, input, select, textarea, [href], [tabindex="0"]', open).filter(function (el) { return !el.disabled && el.offsetParent !== null; });
+    if (!items.length) return;
+    var first = items[0], last = items[items.length - 1];
+    if (!open.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+    else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   }
 
   function openBlock(id) {
     var b = state.blockIndex[id];
     if (!b) return;
+    state.openBlockId = id;
     renderBlock(b);
-    $('#block-modal').hidden = false;
-    $('#block-modal .icon-btn').focus();
+    openOverlay('block-modal');
+    $('#block-modal .ghost-btn').focus();
+    if (!b._summaryOnly) return;
+    // Summary records omit files/tools/rule summary: fetch the full day.
+    cachedGet('/journal' + qs({ date: dayOf(b.start_ts) }), CACHE_TTL_DATA).then(function (r) {
+      indexBlocks(asArray(r && r.blocks), false);
+      if (state.openBlockId === id && !state.blockIndex[id]._summaryOnly) renderBlock(state.blockIndex[id]);
+    }).catch(function () {});
+  }
+
+  function section(title) {
+    var el = h('section', { class: 'stack-sm' }, h('h3', null, title));
+    for (var i = 1; i < arguments.length; i++) append(el, arguments[i]);
+    return el;
   }
 
   function renderBlock(b) {
     $('#block-title').textContent = b.title || b.project || '작업 블록';
+    $('#block-dot').className = 'dot dot-lg ' + agClass(b.agent);
     var body = clear($('#block-body'));
     var t = b.tokens || {};
     var tools = b.tools || {};
     var toolKeys = Object.keys(tools).sort(function (x, y) { return tools[y] - tools[x]; });
     var files = asArray(b.files_touched);
-    var anomalies = asArray(b.anomalies);
+    var children = asArray(b.child_thread_ids).length;
     var llmLabel = { none: '없음', pending: '요약 대기', done: '완료', failed: '실패' }[b.llm_status] || b.llm_status || '없음';
 
-    body.appendChild(h('div', { class: 'oneline' }, oneLine(b)));
-    body.appendChild(h('div', { class: 'chips', style: { 'margin-top': '8px' } },
-      infraPill(b.collector_name || b.collector_id, b.collector_color, b.collector_ip),
-      h('span', { class: 'chip', style: { '--chip': agentColor(b.agent) } }, b.agent),
-      h('span', { class: 'chip' }, '스레드 ' + (1 + asArray(b.child_thread_ids).length) + ' (부모 1 + 자식 ' + asArray(b.child_thread_ids).length + ')'),
-      asArray(b.gateways).map(function (g) { return h('span', { class: 'chip', style: { '--chip': 'var(--accent)' } }, 'gw:' + g); }),
-      asArray(b.models).map(function (m) { return h('span', { class: 'chip' }, m); }),
-      b.git_branch ? h('span', { class: 'chip' }, '⎇ ' + b.git_branch) : null,
-      b.errors ? h('span', { class: 'chip', style: { '--chip': 'var(--s-error)' } }, '오류 ' + b.errors) : null,
-      h('span', { class: 'chip' }, '이벤트 ' + (b.event_count || 0))));
+    body.appendChild(h('div', { class: 'row wrap gap-sm' },
+      agentBadge(b.agent),
+      infraTag(infraName(b), b.collector_color, b.collector_ip),
+      mono(mmdd(dayOf(b.start_ts)) + ' ' + fmtTime(b.start_ts) + '–' + fmtTime(b.end_ts) + ' (' + fmtDur(b.duration_sec) + ')')));
 
-    if (anomalies.length) {
-      body.appendChild(h('div', { class: 'section' }, h('h3', null, '특이사항'),
-        h('ul', { class: 'anomaly-list' }, anomalies.map(function (a) {
-          return h('li', { style: { cursor: 'default' } }, h('strong', null, a.label || a.code), a.details ? ' — ' + a.details : '');
-        }))));
+    if (hasAnomaly(b)) {
+      body.appendChild(section('이상 징후', asArray(b.anomalies).map(function (a) {
+        return h('div', { class: 'row wrap gap-sm' }, h('span', { class: 'badge-anomaly' }, a.label || a.code), a.details ? h('span', { class: 'body-sm muted' }, a.details) : null);
+      })));
     }
 
-    body.appendChild(h('div', { class: 'section' }, h('h3', null, '토큰'),
-      h('table', { class: 'token-table' },
-        h('thead', null, h('tr', null, ['input', 'output', 'cache_read', 'cache_write', 'reasoning', '합계'].map(function (k) { return h('th', null, k); }))),
-        h('tbody', null, h('tr', null,
-          [t.input, t.output, t.cache_read, t.cache_write, t.reasoning, totalTokens(t)].map(function (v) { return h('td', null, fmtNum(v)); }))))));
+    body.appendChild(section('한 줄 요약', h('p', null, b.rule_summary || (b._summaryOnly ? '불러오는 중…' : '-'))));
 
-    body.appendChild(h('div', { class: 'section' }, h('h3', null, '도구 사용'),
-      toolKeys.length ? h('div', { class: 'chips' }, toolKeys.map(function (k) { return h('span', { class: 'chip' }, k + ' ×' + tools[k]); }))
-        : h('p', { class: 'muted small' }, '기록 없음')));
+    var resBtn = h('button', { class: 'btn', type: 'button' }, icon('refresh'), '재요약');
+    resBtn.addEventListener('click', function () { resummarize(b, resBtn); });
+    body.appendChild(h('section', { class: 'ai-card' },
+      h('div', { class: 'row between gap-sm' },
+        h('span', { class: 'row gap-xs label-md' }, icon('auto_awesome'), 'AI 작업 요약 · ' + llmLabel),
+        resBtn),
+      h('p', null, b.llm_summary || 'LLM 요약이 없습니다. 설정에서 LLM을 활성화하거나 [재요약]을 누르세요.'),
+      b.llm_notes ? h('p', null, b.llm_notes) : null,
+      h('footer', { class: 'mono' },
+        h('span', null, '병합된 하위 에이전트: ' + children + '개'),
+        h('span', null, b.git_branch ? 'branch: ' + b.git_branch : 'branch: -'))));
 
-    body.appendChild(h('div', { class: 'section' }, h('h3', null, '변경 파일 (' + files.length + ')'),
-      files.length ? h('ul', { class: 'files' }, files.map(function (f) { return h('li', null, f); })) : h('p', { class: 'muted small' }, '기록 없음')));
+    body.appendChild(section('도구 사용 내역', toolKeys.length
+      ? h('div', { class: 'row wrap gap-sm' }, toolKeys.map(function (k) { return h('span', { class: 'tool-chip' }, k + ' (' + tools[k] + ')'); }))
+      : h('p', { class: 'body-sm muted' }, '기록 없음')));
 
-    body.appendChild(h('div', { class: 'section' }, h('h3', null, '규칙 요약'), h('p', { class: 'summary-text' }, b.rule_summary || '-')));
+    body.appendChild(section('수정한 파일 (' + files.length + ')', files.length
+      ? h('ul', { class: 'file-list' }, files.map(function (f) { return h('li', null, f); }))
+      : h('p', { class: 'body-sm muted' }, '기록 없음')));
 
-    var resBtn = h('button', { class: 'btn btn-sm', type: 'button' }, '재요약');
-    resBtn.addEventListener('click', function () {
-      resBtn.disabled = true;
-      api('POST', '/blocks/' + encodeURIComponent(b.block_id) + '/resummarize').then(function (res) {
-        invalidateCache('/blocks');
-        invalidateCache('/journal');
-        var nb = res && (res.block || (res.block_id ? res : null));
-        if (nb) { state.blockIndex[nb.block_id] = nb; renderBlock(nb); }
-        else { b.llm_status = 'pending'; renderBlock(b); }
-        toast('재요약을 요청했습니다');
-      }).catch(function (e) {
-        resBtn.disabled = false;
-        toast('재요약 실패: ' + e.message, true);
-      });
+    body.appendChild(section('토큰 세부 내역 · 합계 ' + fmtCount(totalTokens(t)), h('div', { class: 'token-grid' },
+      ['input', 'output', 'cache_read', 'cache_write', 'reasoning'].map(function (k) {
+        return h('div', { class: 'token-cell' }, h('div', { class: 'mono muted' }, k), h('div', null, fmtCount(t[k])));
+      }))));
+
+    var meta = [
+      b.project && '프로젝트 ' + b.project,
+      asArray(b.models).length && '모델 ' + asArray(b.models).join(', '),
+      asArray(b.gateways).length && 'gw ' + asArray(b.gateways).join(', '),
+      b.errors && '오류 ' + b.errors,
+      '이벤트 ' + (b.event_count || 0),
+      b.block_id + (b.root_thread_id ? ' · root ' + b.root_thread_id : '')
+    ].filter(Boolean);
+    body.appendChild(h('div', { class: 'stack-xs mono muted' }, meta.map(function (m) { return h('span', null, m); })));
+  }
+
+  function resummarize(b, btn) {
+    btn.disabled = true;
+    var gap = state.tab === 'calendar' ? $('#cal-gap').value : '';
+    api('POST', '/blocks/' + encodeURIComponent(b.block_id) + '/resummarize' + qs({ idle_gap: gap })).then(function (res) {
+      invalidateCache('/blocks');
+      invalidateCache('/journal');
+      var nb = (res && res.block) || b;
+      if (nb === b && res) { b.llm_status = res.status || 'pending'; if (res.llm_summary) b.llm_summary = res.llm_summary; }
+      state.blockIndex[nb.block_id] = nb;
+      if (state.openBlockId === b.block_id) renderBlock(nb);
+      toast(res && res.error ? res.error : '재요약을 요청했습니다', !!(res && res.error));
+      if (state.tab === 'journal') loadJournal();
+      else if (state.tab === 'calendar') loadCalendar();
+    }).catch(function (e) {
+      btn.disabled = false;
+      toast('재요약 실패: ' + e.message, true);
     });
-    body.appendChild(h('div', { class: 'section' },
-      h('div', { class: 'modal-head' }, h('h3', null, 'LLM 요약 · ' + llmLabel), resBtn),
-      b.llm_summary ? h('p', { class: 'summary-text' }, b.llm_summary) : h('p', { class: 'muted small' }, 'LLM 요약이 없습니다. 설정에서 LLM을 활성화하거나 [재요약]을 누르세요.'),
-      b.llm_notes ? h('p', { class: 'summary-text small muted' }, b.llm_notes) : null));
-
-    body.appendChild(h('div', { class: 'section small muted mono' }, b.block_id + ' · root ' + b.root_thread_id));
   }
 
   // ---------------------------------------------------------------- journal
-  function renderJournal(r) {
-    var list = clear($('#journal-list'));
-    state.journal = r || {};
-    var blocks = asArray(state.journal.blocks).slice().sort(function (a, b) { return a.start_ts - b.start_ts; });
-    indexBlocks(blocks, false);
-    var infra = {};
-    blocks.forEach(function (b) {
-      var k = b.collector_id || b.collector_name || 'unknown';
-      if (!infra[k]) infra[k] = { id: b.collector_id, name: b.collector_name || b.collector_id, color: b.collector_color, ip: b.collector_ip, sec: 0, count: 0 };
-      infra[k].sec += (b.duration_sec || 0);
-      infra[k].count++;
-    });
-    var jInfraKeys = Object.keys(infra).sort(function (a, b) { return infra[b].sec - infra[a].sec; });
-    clear($('#journal-summary')).appendChild(h('div', { class: 'panel' },
-      h('h2', null, '오늘의 에이전트 작업 요약'),
-      h('p', { style: { margin: '0 0 10px' } }, blocks.length + '개 블록 · 총 ' + fmtNum(totalTokens(state.journal.total_tokens)) + ' 토큰 (비캐시 ' + fmtNum(nonCache(state.journal.total_tokens)) + ')'),
-      h('h2', null, '오늘의 인프라 분포'),
-      jInfraKeys.length ? h('div', { class: 'infra-summary-list' }, jInfraKeys.map(function (k) {
-        var inf = infra[k];
-        return infraPill(inf.name, inf.color, inf.ip, {
-          extra: inf.count + '블록 · ' + fmtDur(inf.sec),
-          title: '클릭하여 ' + inf.name + ' 필터',
-          onclick: function () { $('#j-collector').value = $('#j-collector').value === inf.id ? '' : (inf.id || ''); loadJournal(); }
-        });
-      })) : h('p', { class: 'small muted' }, '데이터 없음')));
-    if (!blocks.length) { list.appendChild(h('div', { class: 'empty' }, '해당 날짜의 일지가 없습니다.')); return; }
-    var lastGroup = ''; blocks.forEach(function (b) {
-      var hour = Number(safeTZ(function (z) { return new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hour12: false, timeZone: z }).format(new Date(b.start_ts * 1000)); })); var group = hour >= 6 && hour < 12 ? '오전 (06:00–12:00)' : hour >= 12 && hour < 18 ? '오후 (12:00–18:00)' : '밤 / 심야 (18:00–06:00)'; if (group !== lastGroup) { list.appendChild(h('h2', { class: 'timeline-heading' }, group)); lastGroup = group; }
-      list.appendChild(h('article', { class: 'jcard', tabindex: '0', onclick: function (e) { if (!e.target.closest('button')) openBlock(b.block_id); }, onkeydown: function (e) { if (e.key === 'Enter') openBlock(b.block_id); }, style: { '--item': agentColor(b.agent) } },
-        h('div', { class: 'jcard-meta-row' },
-          h('span', { class: 'meta' }, fmtTime(b.start_ts) + ' – ' + fmtTime(b.end_ts) + ' · ' + fmtDur(b.duration_sec)),
-          infraPill(b.collector_name || b.collector_id, b.collector_color, b.collector_ip)),
-        h('h3', null, b.agent + (b.title ? ' · ' + b.title : '') + (b.project ? ' [' + b.project + ']' : '')),
-        h('p', null, b.llm_summary || b.rule_summary || ''),
-        asArray(b.anomalies).length ? h('p', { class: 'small error' }, '⚠ ' + asArray(b.anomalies).map(function (a) { return a.label || a.code; }).join(', ')) : null,
-        h('div', { class: 'btn-row', style: { 'margin-top': '8px' } },
-          h('span', { class: 'small muted' }, fmtNum(totalTokens(b.tokens)) + ' tok · 파일 ' + asArray(b.files_touched).length),
-          h('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: function () { openBlock(b.block_id); } }, '상세'))));
+  function loadActivity(force) {
+    var path = '/activity-days?months=6';
+    function apply(r) { renderStrip(activityMap(r)); }
+    var hit = cacheGet(path, CACHE_TTL_HISTORY);
+    if (!hit) renderStrip({});
+    return cachedGet(path, CACHE_TTL_HISTORY, { force: force === true, onRefresh: apply }).then(function (r) {
+      apply(r);
+      renderMiniCalendar();
+    }).catch(function () {});
+  }
+
+  /** 26 Sunday-first weeks ending with the current one, 4-level green scale. */
+  function renderStrip(days) {
+    var today = todayISO();
+    var start = shiftISO(today, -weekdayOf(today) - 25 * 7);
+    var counts = Object.keys(days).filter(function (d) { return d >= start; }).map(function (d) { return days[d].events || 0; }).filter(Boolean).sort(function (a, b) { return a - b; });
+    var low = counts[Math.floor(counts.length / 3)] || 0, high = counts[Math.floor(counts.length * 2 / 3)] || 0;
+    var strip = clear($('#activity-strip'));
+    var activeCount = 0;
+    for (var w = 0; w < 26; w++) {
+      var column = h('div', { class: 'week-column' });
+      for (var d = 0; d < 7; d++) {
+        (function (iso) {
+          if (iso > today) { column.appendChild(h('span', { class: 'heat future', 'aria-hidden': 'true' })); return; }
+          var events = (days[iso] && days[iso].events) || 0;
+          if (events) activeCount++;
+          var level = !events ? 0 : events <= low ? 1 : events <= high ? 2 : 3;
+          var label = iso + (events ? ' · ' + events + '개 이벤트' : ' · 기록 없음');
+          column.appendChild(h('button', {
+            class: 'heat l' + level + (iso === today ? ' today' : '') + (iso === state.date ? ' selected' : ''),
+            type: 'button', title: label, 'aria-label': label,
+            onclick: function () { openDay(iso); }
+          }));
+        })(shiftISO(start, w * 7 + d));
+      }
+      strip.appendChild(column);
+    }
+    $('#activity-meta').textContent = start.slice(0, 7).replace('-', '.') + ' – ' + today.slice(0, 7).replace('-', '.') + ' · ' + activeCount + '일 활성';
+    strip.scrollLeft = strip.scrollWidth;
+  }
+
+  function journalParams() {
+    return { date: $('#j-date').value || state.date, collector: $('#j-collector').value, agent: $('#j-agent').value, q: $('#j-q').value.trim() };
+  }
+
+  function loadJournal(force) {
+    if (!$('#j-date').value) $('#j-date').value = state.date;
+    var path = '/journal' + qs(journalParams());
+    var seq = ++state.journalSeq;
+    function apply(r) { if (seq === state.journalSeq) renderJournal(r); }
+    if (force === true || !cacheGet(path, CACHE_TTL_DATA)) {
+      state.journal = null;
+      clear($('#journal-timeline')).appendChild(h('p', { class: 'muted' }, '불러오는 중…'));
+      clear($('#daily-summary'));
+      clear($('#journal-infra'));
+      $('#daily-summary-meta').textContent = '';
+    }
+    return cachedGet(path, CACHE_TTL_DATA, {
+      force: force === true,
+      onRefresh: function (fresh) { if (state.tab === 'journal') apply(fresh); }
+    }).then(apply).catch(function (err) {
+      if (seq === state.journalSeq) clear($('#journal-timeline')).appendChild(empty('일지를 불러오지 못했습니다: ' + err.message));
     });
   }
 
-  function loadJournal(e, force) {
-    if (e && e.preventDefault) e.preventDefault();
-    var forceRefresh = force === true;
-    var dateEl = $('#j-date');
-    if (!dateEl.value) dateEl.value = todayISO();
-    var params = { date: dateEl.value, collector: $('#j-collector').value, agent: $('#j-agent').value, q: $('#j-q').value.trim() };
-    var path = '/journal' + qs(params);
-    var seq = ++state.journalSeq;
-    var list = $('#journal-list');
-    if (forceRefresh || !cacheGet(path, CACHE_TTL_DATA)) {
-      clear(list).appendChild(h('p', { class: 'muted' }, '불러오는 중…'));
-    }
-    return cachedGet(path, CACHE_TTL_DATA, {
-      force: forceRefresh,
-      onRefresh: function (fresh) {
-        if (seq === state.journalSeq && state.tab === 'journal') renderJournal(fresh);
-      }
-    }).then(function (r) {
-      if (seq !== state.journalSeq) return;
-      renderJournal(r);
-    }).catch(function (err) {
-      if (seq === state.journalSeq) clear(list).appendChild(h('div', { class: 'empty' }, '일지를 불러오지 못했습니다: ' + err.message));
+  function periodOf(ts) {
+    var hour = tzParts(ts).hour;
+    return hour >= 6 && hour < 12 ? 'morning' : hour >= 12 && hour < 18 ? 'afternoon' : 'night';
+  }
+
+  function journalCard(b) {
+    var files = asArray(b.files_touched);
+    var shown = files.slice(0, 2);
+    if (files.length > 2) shown.push('+' + (files.length - 2) + '개 파일');
+    var t = b.tokens || {};
+    var open = function () { openBlock(b.block_id); };
+    return h('article', {
+      class: 'card-action', tabindex: '0', role: 'button', onclick: open,
+      onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } }
+    },
+      h('header', null,
+        h('div', { class: 'row wrap gap-sm min0' },
+          agentBadge(b.agent),
+          infraTag(infraName(b), b.collector_color, b.collector_ip),
+          h('h3', null, b.title || b.project || '작업 블록'),
+          asArray(b.anomalies).map(function (a) { return h('span', { class: 'badge-anomaly' }, a.label || a.code); })),
+        mono(fmtTime(b.start_ts) + '–' + fmtTime(b.end_ts) + ' · ' + fmtDur(b.duration_sec))),
+      h('p', null, summaryText(b) || '요약 없음'),
+      h('footer', null,
+        mono(shown.length ? shown.join(' · ') : (b.project || '수정한 파일 없음')),
+        h('span', { class: 'badge-mono' }, fmtNum(totalTokens(t)) + ' tokens' + (t.cache_read ? ' · 캐시 ' + Math.round(cacheRate(t)) + '%' : ''))));
+  }
+
+  function renderJournal(r) {
+    state.journal = r || {};
+    var blocks = asArray(state.journal.blocks).slice().sort(function (a, b) { return a.start_ts - b.start_ts; });
+    indexBlocks(blocks, false);
+    legendFromBlocks(blocks, '선택한 날짜');
+    var groups = agentRollup(blocks);
+    var infra = infraRollup(blocks);
+
+    $('#daily-summary-meta').textContent = blocks.length
+      ? groups.length + '개 에이전트 · ' + infra.length + '개 인프라 · ' + fmtDur(duration(blocks))
+      : '';
+    var summary = clear($('#daily-summary'));
+    if (!groups.length) summary.appendChild(empty('작업 기록이 없습니다.'));
+    groups.forEach(function (g) {
+      summary.appendChild(h('div', { class: 'summary-card ag-' + g.fam },
+        h('div', { class: 'row between gap-sm' },
+          h('span', { class: 'row gap-xs label-md' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), famLabel(g.fam)),
+          h('span', { class: 'mono muted truncate' }, infraRollup(g.items).map(infraText).join(', '))),
+        h('p', null, workDigest(g.items, 3))));
+    });
+
+    var timeline = clear($('#journal-timeline'));
+    if (!blocks.length) timeline.appendChild(empty('해당 날짜의 일지가 없습니다.'));
+    PERIODS.forEach(function (p) {
+      var items = blocks.filter(function (b) { return periodOf(b.start_ts) === p.id; });
+      if (!items.length) return;
+      timeline.appendChild(h('section', { class: 'period', 'data-period': p.id },
+        h('div', { class: 'period-head' }, icon(p.icon), h('h2', { class: 'title-md' }, p.label), mono(fmtDur(duration(items)))),
+        items.map(journalCard)));
+    });
+
+    var strip = clear($('#journal-infra'));
+    if (!infra.length) strip.appendChild(h('span', { class: 'body-sm muted' }, '데이터 없음'));
+    infra.forEach(function (m) {
+      var selected = $('#j-collector').value === m.id;
+      strip.appendChild(h('button', { class: 'infra-card', type: 'button', style: { '--infra': collectorColor(m.color) }, 'aria-pressed': String(selected), title: infraText(m) + ' 필터', onclick: function () {
+        $('#j-collector').value = selected ? '' : m.id;
+        loadJournal();
+      } },
+        h('span', null, h('span', { class: 'dot dot-sm', 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, infraText(m))),
+        h('strong', null, fmtH(m.sec) + ' · ' + fmtNum(totalTokens(m.tokens)))));
     });
   }
 
   function journalMarkdown() {
     var r = state.journal || {};
     var blocks = asArray(r.blocks).slice().sort(function (a, b) { return a.start_ts - b.start_ts; });
-    var date = $('#j-date').value || todayISO();
-    var out = ['# AgentLog 작업일지 — ' + date, '',
+    var out = ['# AgentLog 작업일지 — ' + ($('#j-date').value || state.date), '',
       '- 블록 ' + blocks.length + '개 · 총 토큰 ' + totalTokens(r.total_tokens).toLocaleString('en-US') + ' (비캐시 ' + nonCache(r.total_tokens).toLocaleString('en-US') + ')', ''];
     blocks.forEach(function (b) {
-      out.push('## ' + fmtTime(b.start_ts) + '–' + fmtTime(b.end_ts) + ' · ' + b.agent + ' @ ' + (b.collector_name || b.collector_id) + (b.collector_ip ? ' (' + b.collector_ip + ')' : '') + (b.title ? ' · ' + b.title : ''));
+      var t = b.tokens || {};
+      out.push('## ' + fmtTime(b.start_ts) + '–' + fmtTime(b.end_ts) + ' · ' + b.agent + ' @ ' + infraName(b) + (b.collector_ip ? ' (' + b.collector_ip + ')' : '') + (b.title ? ' · ' + b.title : ''));
       if (b.project) out.push('- 프로젝트: ' + b.project);
-      out.push('- 토큰: ' + totalTokens(b.tokens).toLocaleString('en-US') + ' (in ' + (b.tokens.input || 0) + ' / out ' + (b.tokens.output || 0) + ' / cache_r ' + (b.tokens.cache_read || 0) + ' / cache_w ' + (b.tokens.cache_write || 0) + ' / reasoning ' + (b.tokens.reasoning || 0) + ')');
+      out.push('- 토큰: ' + totalTokens(t).toLocaleString('en-US') + ' (in ' + (t.input || 0) + ' / out ' + (t.output || 0) + ' / cache_r ' + (t.cache_read || 0) + ' / cache_w ' + (t.cache_write || 0) + ' / reasoning ' + (t.reasoning || 0) + ')');
       if (asArray(b.files_touched).length) out.push('- 변경 파일: ' + asArray(b.files_touched).map(function (f) { return '`' + f + '`'; }).join(', '));
-      if (asArray(b.anomalies).length) out.push('- 특이사항: ' + asArray(b.anomalies).map(function (a) { return a.label || a.code; }).join(', '));
+      if (hasAnomaly(b)) out.push('- 특이사항: ' + anomalyText(b));
       out.push('');
-      out.push(b.llm_summary || b.rule_summary || '');
+      out.push(summaryText(b));
       out.push('');
     });
     return out.join('\n');
   }
   function journalExport() {
-    var blob = new Blob([journalMarkdown()], { type: 'text/markdown;charset=utf-8' });
-    var a = h('a', { href: URL.createObjectURL(blob), download: 'agentlog-' + ($('#j-date').value || todayISO()) + '.md' });
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+    saveBlob(new Blob([journalMarkdown()], { type: 'text/markdown;charset=utf-8' }), 'agentlog-' + ($('#j-date').value || state.date) + '.md');
   }
 
   // ---------------------------------------------------------------- batch CSV / Excel export
@@ -965,23 +1311,20 @@
       try { return decodeURIComponent(mStar[1].trim().replace(/^"|"$/g, '')); } catch (e) { return mStar[1].trim(); }
     }
     var m = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)/i.exec(header);
-    if (m) return (m[1] || m[2] || '').trim();
-    return '';
+    return m ? (m[1] || m[2] || '').trim() : '';
   }
 
   function setBtnBusy(btn, busy, busyLabel) {
     if (!btn) return;
-    var titleEl = $('.exp-btn-title', btn);
+    var target = $('.exp-btn-title', btn) || btn;
     if (busy) {
-      btn.dataset.origLabel = titleEl ? titleEl.textContent : btn.textContent;
+      btn.dataset.origLabel = target.textContent;
       btn.disabled = true;
-      if (titleEl) titleEl.textContent = busyLabel || '생성 중…';
-      else btn.textContent = busyLabel || '생성 중…';
+      target.textContent = busyLabel || '생성 중…';
     } else {
       btn.disabled = false;
       if (btn.dataset.origLabel !== undefined) {
-        if (titleEl) titleEl.textContent = btn.dataset.origLabel;
-        else btn.textContent = btn.dataset.origLabel;
+        target.textContent = btn.dataset.origLabel;
         delete btn.dataset.origLabel;
       }
     }
@@ -991,11 +1334,7 @@
     var modalBtns = $all('#export-modal .exp-submit');
     modalBtns.forEach(function (b) { b.disabled = true; });
     setBtnBusy(triggerBtn, true, '파일 생성 중…');
-    return fetch(API + '/export' + qs(params), {
-      method: 'GET',
-      credentials: 'same-origin',
-      headers: { 'Accept': '*/*' }
-    }).then(function (res) {
+    return fetch(API + '/export' + qs(params), { method: 'GET', credentials: 'same-origin', headers: { 'Accept': '*/*' } }).then(function (res) {
       if (res.status === 401) {
         showLogin();
         throw new Error('로그인이 필요합니다');
@@ -1004,8 +1343,7 @@
         return res.text().then(function (txt) {
           var data = null;
           if (txt) { try { data = JSON.parse(txt); } catch (e) {} }
-          var msg = (data && (data.error || data.message)) || txt || ('HTTP ' + res.status);
-          throw new Error(msg);
+          throw new Error((data && (data.error || data.message)) || txt || ('HTTP ' + res.status));
         });
       }
       var ext = params.format === 'csv' ? 'csv' : 'xlsx';
@@ -1014,17 +1352,11 @@
         : 'agentlog-' + (params.from || todayISO()) + '-' + (params.to || todayISO()) + '.' + ext;
       var filename = parseContentDispositionFilename(res.headers.get('Content-Disposition')) || fallback;
       return res.blob().then(function (blob) {
-        var url = URL.createObjectURL(blob);
-        var a = h('a', { href: url, download: filename });
-        document.body.appendChild(a);
-        a.click();
-        setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 100);
+        saveBlob(blob, filename);
         toast('다운로드를 시작했습니다: ' + filename);
       });
     }).catch(function (err) {
-      if (err && err.message !== '로그인이 필요합니다') {
-        toast('추출 실패: ' + err.message, true);
-      }
+      if (!isAuthError(err)) toast('추출 실패: ' + err.message, true);
     }).then(function () {
       setBtnBusy(triggerBtn, false);
       modalBtns.forEach(function (b) { b.disabled = false; });
@@ -1032,38 +1364,28 @@
   }
 
   function journalQuickExport(fmt, triggerBtn) {
-    var date = $('#j-date').value || todayISO();
-    var params = fmt === 'csv'
-      ? { format: 'csv', date: date, collector: $('#j-collector').value, agent: $('#j-agent').value, q: $('#j-q').value.trim() }
-      : { format: 'xlsx', date: date, collector: $('#j-collector').value, agent: $('#j-agent').value, q: $('#j-q').value.trim() };
+    var p = journalParams();
+    var params = fmt === 'csv' ? Object.assign({ format: 'csv' }, p) : Object.assign({ format: 'xlsx' }, p);
     return downloadExport(params, triggerBtn);
   }
 
   function applyExportPreset(preset) {
     var today = todayISO();
-    var d = parseISO(today);
     var from = today, to = today;
-    if (preset === 'today') {
-      from = today; to = today;
-    } else if (preset === '7d') {
-      from = shiftISO(today, -6); to = today;
-    } else if (preset === 'this-month' && d) {
-      from = formatUTCISO(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1, 12)));
-      to = today;
-    } else if (preset === 'last-month' && d) {
-      from = formatUTCISO(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1, 12)));
-      to = formatUTCISO(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 0, 12)));
-    } else if (preset === '30d') {
-      from = shiftISO(today, -29); to = today;
-    } else if (preset === '90d') {
-      from = shiftISO(today, -89); to = today;
-    }
+    if (preset === '7d') from = shiftISO(today, -6);
+    else if (preset === 'this-month') from = monthStart(today);
+    else if (preset === 'last-month') {
+      from = shiftMonth(monthStart(today), -1);
+      to = monthEnd(from);
+    } else if (preset === '30d') from = shiftISO(today, -29);
+    else if (preset === '90d') from = shiftISO(today, -89);
     $('#exp-from').value = from;
     $('#exp-to').value = to;
-    $all('#exp-presets .exp-preset').forEach(function (b) {
-      b.setAttribute('aria-pressed', String(b.dataset.preset === preset));
-    });
+    markPreset(preset);
     updateExportRangeInfo();
+  }
+  function markPreset(preset) {
+    $all('#exp-presets .exp-preset').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.preset === preset)); });
   }
 
   function updateExportRangeInfo() {
@@ -1072,6 +1394,7 @@
     var info = $('#exp-range-info');
     var err = $('#exp-error');
     err.hidden = true;
+    function fail(msg) { err.textContent = msg; err.hidden = false; return false; }
     if (!from || !to) {
       info.textContent = '시작일과 종료일을 선택하세요 (최대 366일).';
       return false;
@@ -1079,17 +1402,10 @@
     var diff = isoDiffDays(from, to);
     if (isNaN(diff) || diff < 0) {
       info.textContent = '선택 기간: ' + from + ' ~ ' + to;
-      err.textContent = '종료일은 시작일과 같거나 이후여야 합니다.';
-      err.hidden = false;
-      return false;
+      return fail('종료일은 시작일과 같거나 이후여야 합니다.');
     }
-    var days = diff + 1;
-    info.textContent = '선택 기간: ' + from + ' ~ ' + to + ' (' + days + '일 · 최대 366일)';
-    if (days > 366) {
-      err.textContent = '한 번에 최대 366일까지만 추출할 수 있습니다.';
-      err.hidden = false;
-      return false;
-    }
+    info.textContent = '선택 기간: ' + from + ' ~ ' + to + ' (' + (diff + 1) + '일 · 최대 366일)';
+    if (diff + 1 > 366) return fail('한 번에 최대 366일까지만 추출할 수 있습니다.');
     return true;
   }
 
@@ -1105,14 +1421,37 @@
       var today = todayISO();
       $('#exp-from').value = prefill.from || today;
       $('#exp-to').value = prefill.to || prefill.from || today;
-      $all('#exp-presets .exp-preset').forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
+      markPreset('');
       updateExportRangeInfo();
     }
-    $('#export-modal').hidden = false;
-    ensureCollectors().then(function () {
-      $('#exp-collector').value = prefill.collector || '';
-    });
+    closeSidebar();
+    openOverlay('export-modal');
+    ensureCollectors().then(function () { $('#exp-collector').value = prefill.collector || ''; });
     setTimeout(function () { $('#exp-from').focus(); }, 0);
+  }
+
+  /** Prefills the export modal from the current view's range and filters. */
+  function exportCurrent(view) {
+    view = view || state.tab;
+    if (view === 'calendar') {
+      var range = calRange();
+      var on = enabledFamilies();
+      openExportModal({
+        from: range.from, to: range.to,
+        collector: $('#cal-collector').value,
+        agent: on.length === 1 ? on[0] : '',
+        project: $('#cal-project').value.trim(),
+        idle_gap: $('#cal-gap').value
+      });
+    } else if (view === 'journal') {
+      var p = journalParams();
+      openExportModal({ from: p.date, to: p.date, collector: p.collector, agent: p.agent, q: p.q });
+    } else if (view === 'analytics') {
+      var r = metricRange();
+      openExportModal({ from: r.from, to: r.to, collector: $('#metric-collector').value, agent: $('#metric-agent').value });
+    } else {
+      openExportModal({ preset: '7d' });
+    }
   }
 
   function submitExportModal(fmt, triggerBtn) {
@@ -1129,13 +1468,365 @@
       q: $('#exp-q').value.trim(),
       idle_gap: state.exportIdleGap || ''
     };
-    var params = fmt === 'csv'
-      ? Object.assign({ format: 'csv' }, base)
-      : Object.assign({ format: 'xlsx' }, base);
+    var params = fmt === 'csv' ? Object.assign({ format: 'csv' }, base) : Object.assign({ format: 'xlsx' }, base);
     return downloadExport(params, triggerBtn);
   }
 
+  // ---------------------------------------------------------------- BI
+  function logsVisible() { return !$('#analytics-logs').hidden; }
+  function metricRange() {
+    var to = shiftISO(todayISO(), state.metricOffset * state.metricDays);
+    return { from: shiftISO(to, -(state.metricDays - 1)), to: to };
+  }
+
+  function loadMetrics(force) {
+    var params = { days: state.metricDays, collector: $('#metric-collector').value, agent: $('#metric-agent').value };
+    if (state.metricOffset) {
+      var r = metricRange();
+      delete params.days;
+      params.from = r.from;
+      params.to = r.to;
+    }
+    $all('#metric-period button').forEach(function (b) { b.setAttribute('aria-pressed', String(Number(b.dataset.days) === state.metricDays)); });
+    var seq = ++state.metricSeq;
+    var path = '/metrics' + qs(params);
+    function apply(m) { if (seq === state.metricSeq) renderMetrics(m); }
+    if (force !== true && !cacheGet(path, CACHE_TTL_DATA)) $('#analytics-bi').style.setProperty('opacity', '.5');
+    return cachedGet(path, CACHE_TTL_DATA, {
+      force: force === true,
+      onRefresh: function (fresh) { if (state.tab === 'analytics' && !logsVisible()) apply(fresh); }
+    }).then(apply).catch(function (e) {
+      if (seq === state.metricSeq && !isAuthError(e)) toast('메트릭 조회 실패: ' + e.message, true);
+    }).then(function () { if (seq === state.metricSeq) $('#analytics-bi').style.removeProperty('opacity'); });
+  }
+
+  function renderMetrics(m) {
+    m = state.metrics = m || {};
+    renderMetricKpis(m);
+    renderTrend(m);
+    renderEfficiency(m);
+    renderInfraMatrix(m);
+    renderProjects(m);
+    if (state.tab === 'analytics') {
+      var by = {};
+      asArray(m.agent_efficiency).forEach(function (a) { var f = famOf(a.agent); by[f] = (by[f] || 0) + (a.active_sec || 0); });
+      renderLegend(by, '분석 기간');
+    }
+  }
+
+  function renderMetricKpis(m) {
+    var box = clear($('#metric-kpis'));
+    var t = m.total_tokens || {};
+    function card(title, iconName, iconClass, value, badge, badgeClass, sub) {
+      return kpiCard(title, iconName, iconClass, [kpiValue(value), mono(badge, badgeClass)], h('p', { class: 'body-sm muted' }, sub));
+    }
+    var names = asArray(m.infra_hourly).filter(function (x) { return x.blocks; }).map(function (x) { return x.collector_name || x.collector_id; });
+    box.appendChild(card('캐시 적중률 및 절감', 'savings', 'accent-codex', pct(m.cache_hit_rate), fmtNum(m.cache_saved_tokens) + ' 절감', 'accent-codex',
+      '캐시 읽기 ' + fmtNum(t.cache_read) + ' · 일반 입력 ' + fmtNum(t.input)));
+    box.appendChild(card('평균 작업 블록 길이', 'timelapse', '', fmtDur(m.avg_block_duration_sec), fmtCount(m.total_blocks) + '블록', 'muted',
+      '총 활성 시간 ' + fmtDur(m.total_active_sec)));
+    box.appendChild(card('도구 호출 성공률', 'check_circle', 'accent-antigravity', pct(m.tool_success_rate), fmtCount(m.total_tool_calls) + '회', 'muted',
+      '오류 ' + fmtCount(m.total_errors) + '건 · 이상 징후 ' + fmtCount(m.anomaly_count) + '건'));
+    box.appendChild(card('멀티 인프라 병렬도', 'hub', 'accent-hermes', '최대 ' + (m.parallelism_peak || 0) + 'x', (m.active_collectors || 0) + '개 기기', 'muted',
+      names.length ? names.join(' + ') : '활동한 기기 없음'));
+  }
+
+  function renderTrend(m) {
+    var trend = clear($('#metric-trend'));
+    var days = asArray(m.daily_trend);
+    var max = Math.max.apply(null, [1].concat(days.map(function (x) { return (x.non_cache_tokens || 0) + (x.cache_read_tokens || 0); })));
+    $('#metric-trend-title').textContent = '일별 토큰 사용량 추이 (' + (state.metricOffset ? days.length + '일' : '최근 ' + state.metricDays + '일') + ')';
+    trend.classList.toggle('dense', days.length > 20);
+    var every = Math.max(1, Math.ceil(days.length / 14));
+    if (!days.length) trend.appendChild(empty('데이터 없음'));
+    days.forEach(function (x, i) {
+      var label = x.date + ' · 일반 ' + fmtNum(x.non_cache_tokens) + ' · 캐시 읽기 ' + fmtNum(x.cache_read_tokens);
+      var showTick = (days.length - 1 - i) % every === 0;
+      trend.appendChild(h('div', { class: 'trend-item', title: label, role: 'img', 'aria-label': label },
+        h('div', { class: 'trend-bars' },
+          h('div', { class: 'bar-normal', style: { height: ((x.non_cache_tokens || 0) / max * 100) + '%' } }),
+          h('div', { class: 'bar-cache', style: { height: ((x.cache_read_tokens || 0) / max * 100) + '%' } })),
+        h('small', null, showTick ? (every > 1 ? x.date.slice(5).replace('-', '/') : x.date.slice(8)) : '')));
+    });
+  }
+
+  function renderEfficiency(m) {
+    var by = {};
+    asArray(m.agent_efficiency).forEach(function (a) {
+      var f = famOf(a.agent);
+      var g = by[f] || (by[f] = { fam: f, sec: 0, share: 0, tokens: {} });
+      g.sec += a.active_sec || 0;
+      g.share += a.share_pct || 0;
+      addTokens(g.tokens, a.tokens);
+    });
+    $('#metric-agents-total').textContent = fmtNum(totalTokens(m.total_tokens)) + ' total';
+    var box = clear($('#metric-agents'));
+    var rows = Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return b.share - a.share; });
+    if (!rows.length) box.appendChild(h('p', { class: 'body-sm muted' }, '데이터 없음'));
+    rows.forEach(function (g) {
+      box.appendChild(h('div', { class: 'stack-xs ag-' + g.fam },
+        h('div', { class: 'row between wrap gap-sm' },
+          h('span', { class: 'row gap-xs label-md' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), famLabel(g.fam)),
+          mono(fmtNum(totalTokens(g.tokens)) + ' · 캐시 ' + Math.round(cacheRate(g.tokens)) + '% · ' + fmtH(g.sec))),
+        h('div', { class: 'meter', title: '토큰 비중 ' + pct(g.share) }, h('span', { style: { width: Math.max(0, Math.min(100, g.share)) + '%' } }))));
+    });
+  }
+
+  function renderInfraMatrix(m) {
+    var box = clear($('#metric-infra'));
+    var rows = asArray(m.infra_hourly);
+    $('#metric-infra-meta').textContent = rows.length + '개 노드 · ' + (tz() === 'Asia/Seoul' ? 'KST' : tz()) + ' 기준';
+    var toggle = $('#metric-infra-toggle');
+    toggle.setAttribute('aria-pressed', String(state.infraDetail));
+    if (!rows.length) { box.appendChild(h('p', { class: 'body-sm muted' }, '데이터 없음')); return; }
+    var heads = state.infraDetail
+      ? Array.from({ length: 24 }, function (_, i) { return pad2(i); })
+      : ['새벽 (00–06)', '오전 (06–12)', '오후 (12–18)', '심야 (18–24)'];
+    var tones = ['ag-claude', 'ag-codex', 'ag-hermes', 'ag-antigravity', 'ag-pi'];
+    var body = rows.map(function (x, row) {
+      var hourly = x.hourly_minutes || [];
+      var name = x.collector_name || x.collector_id;
+      var node = h('td', null, infraTag(name, x.collector_color, x.collector_ip));
+      if (state.infraDetail) {
+        var maxHour = Math.max.apply(null, [1].concat(hourly));
+        return h('tr', null, node, heads.map(function (_, i) {
+          var v = hourly[i] || 0;
+          var alpha = v ? 0.2 + 0.8 * v / maxHour : 0;
+          return h('td', { title: i + '시 · ' + v + '분' }, h('div', { class: 'hour-cell', style: alpha ? { background: 'rgba(16,185,129,' + alpha.toFixed(2) + ')' } : null }));
+        }));
+      }
+      var sums = [0, 6, 12, 18].map(function (from) { return sum(hourly.slice(from, from + 6), function (v) { return v; }); });
+      var max = Math.max.apply(null, [1].concat(sums));
+      return h('tr', { class: tones[row % tones.length] }, node, sums.map(function (v) {
+        var level = !v ? 0 : v >= max * 0.8 ? 3 : v >= max * 0.5 ? 2 : v >= max * 0.2 ? 1 : 0;
+        return h('td', { class: 'center' }, h('span', { class: 'heat-pill h' + level }, (v / 60).toFixed(1) + 'h'));
+      }));
+    });
+    box.appendChild(h('table', { class: 'table' + (state.infraDetail ? ' hours' : '') },
+      h('thead', null, h('tr', null, h('th', null, '인프라 노드 (IP)'), heads.map(function (x) { return h('th', { class: 'center' }, x); }))),
+      h('tbody', null, body)));
+  }
+
+  function renderProjects(m) {
+    var all = asArray(m.project_metrics);
+    var rows = all.slice(0, 8);
+    $('#metric-projects-meta').textContent = rows.length ? '상위 ' + rows.length + '개 저장소' : '';
+    var box = clear($('#metric-projects'));
+    if (!rows.length) box.appendChild(h('p', { class: 'body-sm muted' }, '데이터 없음'));
+    else box.appendChild(h('table', { class: 'table' },
+      h('thead', null, h('tr', null, ['프로젝트', '활성 시간', '총 토큰', '도구 호출', '오류율'].map(function (x, i) { return h('th', { class: i ? 'num' : null }, x); }))),
+      h('tbody', null, rows.map(function (x) {
+        var rate = x.tool_calls ? x.errors / x.tool_calls * 100 : 0;
+        return h('tr', null,
+          h('td', { title: asArray(x.agents).join(', ') }, x.project),
+          h('td', { class: 'num' }, fmtH(x.active_sec)),
+          h('td', { class: 'num' }, fmtNum(totalTokens(x.tokens))),
+          h('td', { class: 'num' }, fmtCount(x.tool_calls)),
+          h('td', { class: 'num ' + (rate >= 3 ? 'accent-error' : 'accent-codex') }, pct(rate)));
+      }))));
+    var chips = clear($('#metric-chips'));
+    [['블록', m.total_blocks], ['도구 호출', m.total_tool_calls], ['오류', m.total_errors], ['프로젝트', all.length]].forEach(function (x) {
+      chips.appendChild(h('span', { class: 'badge-mono' }, x[0] + ' ' + fmtCount(x[1])));
+    });
+  }
+
+  // ---------------------------------------------------------------- server LOG
+  function fmtLogTime(iso) {
+    if (!iso) return '-';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    return safeTZ(function (z) {
+      return d.toLocaleString('sv-SE', { timeZone: z, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+    });
+  }
+  function loadLogs() {
+    clearInterval(state.logTimer);
+    if ($('#log-auto').checked && state.tab === 'analytics' && logsVisible()) state.logTimer = setInterval(loadLogs, 5000);
+    var seq = ++state.logSeq;
+    return api('GET', '/logs' + qs({ level: state.logLevel, event: $('#log-event').value, q: $('#log-q').value.trim(), limit: 200 })).then(function (r) {
+      if (seq !== state.logSeq) return;
+      renderLogs(r || {});
+    }).catch(function (e) { if (!isAuthError(e)) toast('로그 조회 실패: ' + e.message, true); });
+  }
+  function renderLogs(r) {
+    var levels = clear($('#log-levels'));
+    ['ALL', 'INFO', 'WARN', 'ERROR', 'DEBUG'].forEach(function (level) {
+      var count = level === 'ALL' ? r.total_buffered : (r.counts || {})[level];
+      levels.appendChild(h('button', { class: 'chip', type: 'button', 'aria-pressed': String((state.logLevel || 'ALL') === level), onclick: function () {
+        state.logLevel = level === 'ALL' ? '' : level;
+        loadLogs();
+      } }, level + ' ' + (count || 0)));
+    });
+    var rows = [];
+    asArray(r.entries).forEach(function (entry) {
+      var attrs = entry.attrs || {};
+      var key = String(entry.seq);
+      var detail = h('tr', { hidden: !state.logOpen[key] }, h('td', { colspan: '5' }, h('pre', null, JSON.stringify(attrs, null, 2))));
+      var toggle = function () {
+        detail.hidden = !detail.hidden;
+        state.logOpen[key] = !detail.hidden;
+        row.setAttribute('aria-expanded', String(!detail.hidden));
+      };
+      var row = h('tr', { class: 'log-row', tabindex: '0', 'aria-expanded': String(!!state.logOpen[key]), onclick: toggle,
+        onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } } },
+        h('td', null, entry.seq),
+        h('td', { title: entry.time }, fmtLogTime(entry.time)),
+        h('td', { class: 'level-' + String(entry.level).replace(/[^A-Z]/g, '') }, entry.level),
+        h('td', null, entry.msg),
+        h('td', null, Object.keys(attrs).map(function (k) { return k + '=' + (typeof attrs[k] === 'object' ? JSON.stringify(attrs[k]) : String(attrs[k])); }).join(' · ')));
+      rows.push(row, detail);
+    });
+    var box = clear($('#log-table'));
+    if (!rows.length) { box.appendChild(empty('조건에 맞는 로그가 없습니다.')); return; }
+    box.appendChild(h('table', { class: 'table' },
+      h('thead', null, h('tr', null, ['#Seq', '시각', '레벨', '이벤트', '핵심 속성'].map(function (x) { return h('th', null, x); }))),
+      h('tbody', null, rows)));
+  }
+
   // ---------------------------------------------------------------- devices / pairing
+  function loadDevices(background) {
+    var seq = ++state.deviceSeq;
+    return api('GET', '/dashboard').then(function (d) {
+      if (seq !== state.deviceSeq) return;
+      d = d || {};
+      renderFleetStrip(d);
+      setCollectors(asArray(d.collectors));
+      renderDevices(background === true);
+    }).catch(function (e) {
+      if (!isAuthError(e)) clear($('#device-list')).appendChild(empty('기기 목록을 불러오지 못했습니다: ' + e.message));
+    });
+  }
+  function renderFleetStrip(d) {
+    var box = clear($('#device-status'));
+    [['online', 'check_circle'], ['delayed', 'hourglass_top'], ['offline', 'cloud_off'], ['error', 'warning'], ['paused', 'pause_circle'], ['pending', 'pending']].forEach(function (x) {
+      var n = d[x[0] + '_count'] || 0;
+      box.appendChild(kpiCard(STATUS[x[0]].label, x[1], '', [kpiValue(String(n), x[0] === 'error' && n ? 'is-error' : '')]));
+    });
+    box.appendChild(kpiCard('오늘 총 토큰', 'token', '', [kpiValue(fmtNum(totalTokens(d.today_tokens))), mono('비캐시 ' + fmtNum(nonCache(d.today_tokens)))]));
+  }
+
+  function refreshAfterCollectorChange() {
+    invalidateCache();
+    loadCollectors().then(function () {
+      if (state.tab !== 'settings') loadTab(state.tab);
+    }).catch(function () {});
+  }
+
+  function buildCollectorEditor(c, onSaved) {
+    var nameIn = h('input', { class: 'control', type: 'text', value: c.name || c.hostname || '', maxlength: '100', placeholder: '인프라 이름', 'aria-label': '인프라 이름' });
+    var colorIn = h('input', { type: 'color', value: collectorColor(c.color), 'aria-label': '인프라 색상' });
+    var saveBtn = h('button', { class: 'btn btn-primary btn-sm', type: 'button' }, '저장');
+    var presets = h('div', { class: 'row wrap gap-xs' }, INFRA_PALETTE.map(function (hex) {
+      return h('button', { class: 'color-swatch', type: 'button', title: hex, 'aria-label': '색상 ' + hex, style: { background: hex }, onclick: function () { colorIn.value = hex; } });
+    }));
+    function submit() {
+      var name = nameIn.value.trim();
+      if (!name) { toast('인프라 이름을 입력하세요', true); nameIn.focus(); return; }
+      saveBtn.disabled = true;
+      api('PATCH', '/collectors/' + encodeURIComponent(c.id), { name: name, color: colorIn.value }).then(function (updated) {
+        invalidateCache();
+        toast('인프라 정보를 저장했습니다');
+        if (onSaved) onSaved(updated);
+      }).catch(function (e) {
+        toast('저장 실패: ' + e.message, true);
+      }).then(function () { saveBtn.disabled = false; });
+    }
+    saveBtn.addEventListener('click', submit);
+    nameIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+    return h('div', { class: 'editor' }, h('div', { class: 'row gap-sm' }, nameIn, colorIn, saveBtn), presets);
+  }
+
+  function collectorAction(method, path, done, fail) {
+    api(method, path).then(function () { invalidateCache(); toast(done); loadDevices(); })
+      .catch(function (e) { toast(fail + ': ' + e.message, true); });
+  }
+  function deleteBtn(c) {
+    return h('button', { class: 'btn btn-sm btn-danger', type: 'button', onclick: function () {
+      if (!confirm(collectorLabel(c) + '을(를) 삭제할까요? 되돌릴 수 없습니다.')) return;
+      collectorAction('DELETE', '/collectors/' + encodeURIComponent(c.id), '삭제했습니다', '삭제 실패');
+    } }, '삭제');
+  }
+
+  function deviceCard(c) {
+    var tokenBox = h('div', { class: 'stack-sm', hidden: true });
+    var editBox = h('div', { hidden: true }, buildCollectorEditor(c, function () {
+      editBox.hidden = true;
+      loadDevices();
+    }));
+    function rotate() {
+      if (!confirm(collectorLabel(c) + '의 토큰을 재발급할까요? 기존 토큰은 즉시 무효화됩니다.')) return;
+      api('POST', '/collectors/' + encodeURIComponent(c.id) + '/rotate').then(function (r) {
+        append(clear(tokenBox), [
+          h('p', { class: 'body-sm accent-error' }, '새 토큰은 지금 한 번만 표시됩니다. 엣지 설정에 반영하세요.'),
+          h('div', { class: 'cmd' }, h('span', { class: 'secret' }, r.token), h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { copyText(r.token); } }, '토큰 복사'))
+        ]);
+        tokenBox.hidden = false;
+      }).catch(function (e) { toast('재발급 실패: ' + e.message, true); });
+    }
+    function revoke() {
+      if (!confirm(collectorLabel(c) + '을(를) 폐기할까요? 이 기기는 더 이상 수집 데이터를 보낼 수 없습니다.')) return;
+      collectorAction('POST', '/collectors/' + encodeURIComponent(c.id) + '/revoke', '폐기했습니다', '폐기 실패');
+    }
+    var outboxLimit = (state.settings && state.settings.outbox_alert_threshold) || 100;
+    var agents = asArray(c.active_agents);
+    return h('article', { class: 'device-card', style: { '--infra': collectorColor(c.color) } },
+      h('div', { class: 'row between wrap gap-sm' },
+        h('div', { class: 'row gap-sm min0' },
+          h('span', { class: 'dot', 'aria-hidden': 'true' }),
+          h('strong', { class: 'title-md truncate' }, collectorLabel(c)),
+          c.last_ip ? h('span', { class: 'badge-mono' }, c.last_ip) : null),
+        c.revoked ? h('span', { class: 'status-badge', style: { '--badge': STATUS.error.color } }, '폐기됨') : statusBadge(c.status, c)),
+      h('div', { class: 'mono muted' }, [c.hostname, c.os && osLabel(c.os) + '/' + c.arch, c.collector_version && 'v' + String(c.collector_version).replace(/^v/, '')].filter(Boolean).join(' · ')),
+      h('dl', { class: 'kv' },
+        h('dt', null, '하트비트'), h('dd', null, fmtAgo(c.last_heartbeat_at)),
+        h('dt', null, '마지막 수집'), h('dd', null, fmtAgo(c.last_ingest_at)),
+        h('dt', null, '오늘 토큰'), h('dd', null, fmtNum(totalTokens(c.today_tokens)) + ' (비캐시 ' + fmtNum(nonCache(c.today_tokens)) + ')'),
+        h('dt', null, 'outbox'), h('dd', { class: c.outbox_pending >= outboxLimit ? 'accent-error' : null }, (c.outbox_pending || 0) + '건')),
+      c.last_error ? h('p', { class: 'error-text' }, c.last_error) : null,
+      agents.length ? h('div', { class: 'row wrap gap-xs' }, agents.map(agentBadge)) : null,
+      editBox,
+      tokenBox,
+      h('div', { class: 'row wrap gap-xs device-actions' },
+        h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { editBox.hidden = !editBox.hidden; } }, '이름·색상 편집'),
+        h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { openDrawer(c.id); } }, '런타임 상세'),
+        c.revoked ? null : h('button', { class: 'btn btn-sm', type: 'button', onclick: rotate }, '토큰 재발급'),
+        c.revoked ? null : h('button', { class: 'btn btn-sm btn-danger', type: 'button', onclick: revoke }, '폐기'),
+        deleteBtn(c)));
+  }
+
+  function renderDevices(background) {
+    var pending = state.collectors.filter(function (c) { return !c.approved && !c.revoked; });
+    var registered = state.collectors.filter(function (c) { return c.approved || c.revoked; });
+
+    var pl = $('#pending-list');
+    // Keep what the user is typing across background refreshes.
+    if (!(background && pl.contains(document.activeElement))) {
+      clear(pl);
+      if (!pending.length) pl.appendChild(h('p', { class: 'body-sm muted' }, '승인 대기 중인 기기가 없습니다.'));
+      pending.forEach(function (c) {
+        var nameIn = h('input', { class: 'control grow', type: 'text', value: c.name || c.hostname || '', 'aria-label': '기기 이름', maxlength: '100' });
+        var colorIn = h('input', { type: 'color', value: c.color ? collectorColor(c.color) : INFRA_PALETTE[0], 'aria-label': '기기 색상' });
+        pl.appendChild(h('div', { class: 'pending-row' },
+          h('div', { class: 'row wrap gap-sm' }, h('strong', { class: 'title-md' }, c.hostname || c.id), c.last_ip ? h('span', { class: 'badge-mono' }, c.last_ip) : null),
+          h('div', { class: 'mono muted' }, [osLabel(c.os), c.arch, c.collector_version, fmtAgo(c.created_at)].filter(Boolean).join(' · ')),
+          h('div', { class: 'row wrap gap-sm' }, nameIn, colorIn,
+            h('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: function () {
+              api('POST', '/collectors/' + encodeURIComponent(c.id) + '/approve', { name: nameIn.value.trim(), color: colorIn.value })
+                .then(function () { invalidateCache(); toast('승인했습니다'); loadDevices(); })
+                .catch(function (e) { toast('승인 실패: ' + e.message, true); });
+            } }, '승인'),
+            deleteBtn(c))));
+      });
+    }
+
+    var dl = $('#device-list');
+    // An open editor or one-time token must survive background polling.
+    if (background && ($('.secret', dl) || $all('.editor', dl).some(function (e) { return !e.parentNode.hidden; }))) return;
+    clear(dl);
+    if (!registered.length) dl.appendChild(empty('등록된 기기가 없습니다. 아래에서 페어링 코드를 발급하세요.'));
+    registered.forEach(function (c) { dl.appendChild(deviceCard(c)); });
+  }
+
   function pairCommands(code) {
     var origin = location.origin;
     return [
@@ -1147,147 +1838,88 @@
   function issuePairCode(e) {
     if (e) e.preventDefault();
     api('POST', '/pairing/codes', { name: $('#pair-name').value.trim(), color: $('#pair-color').value, auto_approve: $('#pair-auto-approve').checked }).then(function (r) {
-      var box = $('#pair-result');
-      box.hidden = false;
-      $('#pair-code').textContent = r.code;
+      $('#pair-result').hidden = false;
+      var codeEl = $('#pair-code');
+      codeEl.textContent = r.code;
+      codeEl.classList.remove('expired');
       var cmds = clear($('#pair-cmds'));
       pairCommands(r.code).forEach(function (c) {
         cmds.appendChild(h('div', { class: 'cmd' },
-          h('span', { class: 'cmd-label' }, c[0]),
+          h('span', { class: 'label-md' }, c[0]),
           h('code', null, c[1]),
           h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { copyText(c[1]); } }, '복사')));
       });
       clearInterval(state.pairTimer);
+      function poll() {
+        if (state.tab === 'devices') loadDevices(true);
+      }
       var tick = function () {
         var left = Math.floor(r.expires_at - Date.now() / 1000);
         var cd = $('#pair-countdown');
         if (left <= 0) {
           cd.textContent = '만료됨';
-          $('#pair-code').style.opacity = '.4';
+          codeEl.classList.add('expired');
           clearInterval(state.pairTimer);
-          loadDevices();
+          poll();
           return;
         }
-        $('#pair-code').style.opacity = '';
-        cd.textContent = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
-        if (left % 10 === 0) loadDevices(); // pick up new pending collectors
+        cd.textContent = Math.floor(left / 60) + ':' + pad2(left % 60);
+        if (left % 10 === 0) poll(); // pick up new pending collectors
       };
       tick();
       state.pairTimer = setInterval(tick, 1000);
     }).catch(function (e) { toast('코드 발급 실패: ' + e.message, true); });
   }
 
-  function loadDevices() {
-    return loadCollectors().then(renderDevices).catch(function (e) {
-      clear($('#device-list')).appendChild(h('div', { class: 'empty' }, '기기 목록을 불러오지 못했습니다: ' + e.message));
+  var drawerSeq = 0;
+  function openDrawer(id) {
+    var body = clear($('#drawer-body'));
+    var seq = ++drawerSeq;
+    body.appendChild(h('p', { class: 'muted' }, '불러오는 중…'));
+    $('#drawer-title').textContent = '기기 상세';
+    openOverlay('drawer');
+    $('#drawer .ghost-btn').focus();
+    api('GET', '/collectors/' + encodeURIComponent(id)).then(function (c) {
+      if (seq !== drawerSeq) return;
+      c = (c && c.collector) || c;
+      $('#drawer-title').textContent = collectorLabel(c);
+      var dot = $('#drawer-dot');
+      dot.style.setProperty('--infra', collectorColor(c.color));
+      clear(body);
+      body.appendChild(h('div', { class: 'row wrap gap-sm' },
+        infraTag(collectorLabel(c), c.color, c.last_ip),
+        statusBadge(c.status, c),
+        c.paused ? h('span', { class: 'status-badge', style: { '--badge': STATUS.paused.color } }, '일시중지') : null));
+      body.appendChild(h('dl', { class: 'kv' },
+        h('dt', null, 'ID'), h('dd', null, c.id),
+        h('dt', null, '최근 IP'), h('dd', null, c.last_ip || '-'),
+        h('dt', null, '호스트'), h('dd', null, c.hostname || '-'),
+        h('dt', null, 'OS / Arch'), h('dd', null, (osLabel(c.os) || '-') + ' / ' + (c.arch || '-')),
+        h('dt', null, '버전'), h('dd', null, c.collector_version || '-'),
+        h('dt', null, '등록'), h('dd', null, fmtDateTime(c.created_at)),
+        h('dt', null, '하트비트'), h('dd', null, fmtAgo(c.last_heartbeat_at))));
+      if (c.last_error) body.appendChild(h('p', { class: 'error-text' }, c.last_error));
+      body.appendChild(section('인프라 이름·색상 변경', buildCollectorEditor(c, function () {
+        openDrawer(c.id);
+        refreshAfterCollectorChange();
+      })));
+      var rts = c.runtimes || {};
+      var names = RUNTIMES.slice();
+      Object.keys(rts).forEach(function (k) { if (names.indexOf(k) < 0) names.push(k); });
+      body.appendChild(section('런타임', names.map(function (n) {
+        var r = rts[n];
+        var badge = !r ? ['보고 없음', 'var(--outline)']
+          : !r.installed ? ['미설치', STATUS.offline.color]
+          : r.parse_errors > 0 || r.last_error ? ['파싱 오류 ' + (r.parse_errors || 0), STATUS.error.color]
+          : ['정상', STATUS.online.color];
+        return h('div', { class: 'runtime-card ' + agClass(n) },
+          h('div', { class: 'row between gap-sm' }, h('strong', { class: 'title-md' }, n), h('span', { class: 'status-badge', style: { '--badge': badge[1] } }, badge[0])),
+          r ? h('div', { class: 'mono muted' }, '세션 ' + (r.session_count || 0) + (r.mode ? ' · 모드 ' + r.mode : '')) : null,
+          r && r.last_error ? h('div', { class: 'error-text' }, r.last_error) : null);
+      })));
+    }).catch(function (e) {
+      if (seq === drawerSeq) clear(body).appendChild(h('p', { class: 'error-text' }, '불러오기 실패: ' + e.message));
     });
-  }
-
-  function renderDevices() {
-    var pending = state.collectors.filter(function (c) { return !c.approved && !c.revoked; });
-    var approved = state.collectors.filter(function (c) { return c.approved || c.revoked; });
-
-    var pl = clear($('#pending-list'));
-    if (!pending.length) pl.appendChild(h('p', { class: 'muted small' }, '승인 대기 중인 기기가 없습니다.'));
-    pending.forEach(function (c) {
-      var nameIn = h('input', { type: 'text', value: c.name || c.hostname || '', 'aria-label': '기기 이름', maxlength: '100' });
-      var colorIn = h('input', { type: 'color', value: collectorColor(c.color || randomColor()), 'aria-label': '기기 색상' });
-      pl.appendChild(h('div', { class: 'row' },
-        h('div', null,
-          h('div', { class: 'btn-row', style: { gap: '6px' } }, h('strong', null, c.hostname || c.id), c.last_ip ? h('span', { class: 'ip-tag' }, c.last_ip) : null),
-          h('div', { class: 'small muted' }, [c.os, c.arch, c.collector_version && 'v' + c.collector_version, fmtAgo(c.created_at)].filter(Boolean).join(' · '))),
-        h('div', { class: 'row-inputs' }, nameIn, colorIn,
-          h('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: function () {
-            api('POST', '/collectors/' + encodeURIComponent(c.id) + '/approve', { name: nameIn.value.trim(), color: colorIn.value })
-              .then(function () { invalidateCache(); toast('승인했습니다'); loadDevices(); })
-              .catch(function (e) { toast('승인 실패: ' + e.message, true); });
-          } }, '승인'),
-          deleteBtn(c))));
-    });
-
-    var dl = clear($('#device-list'));
-    if (!approved.length) dl.appendChild(h('p', { class: 'muted small' }, '등록된 기기가 없습니다.'));
-    approved.forEach(function (c) {
-      var tokenBox = h('div', { hidden: true });
-      var editBox = h('div', { hidden: true });
-      editBox.appendChild(buildCollectorEditor(c, function () { loadDevices(); }));
-      dl.appendChild(h('div', { class: 'row', style: { 'border-left': '4px solid ' + collectorColor(c.color) } },
-        h('div', null,
-          h('div', { class: 'btn-row' },
-            infraPill(collectorLabel(c), c.color, c.last_ip),
-            c.revoked ? h('span', { class: 'badge', style: { '--badge': STATUS.error.color } }, '폐기됨') : statusBadge(c.status, c)),
-          h('div', { class: 'small muted', style: { margin: '6px 0' } }, [c.hostname && ('호스트 ' + c.hostname), c.os && c.os + '/' + c.arch, '하트비트 ' + fmtAgo(c.last_heartbeat_at), '수집 ' + fmtAgo(c.last_ingest_at), '오늘 토큰 ' + fmtNum(totalTokens(c.today_tokens)), 'outbox ' + (c.outbox_pending || 0), asArray(c.active_agents).length && ('에이전트 ' + asArray(c.active_agents).join(', '))].filter(Boolean).join(' · ')),
-          editBox,
-          tokenBox),
-        h('div', { class: 'row-inputs' },
-          h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { editBox.hidden = !editBox.hidden; } }, '이름·색상 편집'),
-          h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { openDrawer(c.id); } }, '런타임 상세'),
-          c.revoked ? null : h('button', { class: 'btn btn-sm', type: 'button', onclick: function () {
-            if (!confirm(collectorLabel(c) + '의 토큰을 재발급할까요? 기존 토큰은 즉시 무효화됩니다.')) return;
-            api('POST', '/collectors/' + encodeURIComponent(c.id) + '/rotate').then(function (r) {
-              clear(tokenBox).appendChild(h('div', null,
-                h('p', { class: 'small', style: { color: 'var(--s-delayed)', margin: '8px 0 4px' } }, '새 토큰은 지금 한 번만 표시됩니다. 엣지 설정에 반영하세요.'),
-                h('div', { class: 'token-once' }, r.token),
-                h('button', { class: 'btn btn-sm', type: 'button', style: { 'margin-top': '6px' }, onclick: function () { copyText(r.token); } }, '토큰 복사')));
-              tokenBox.hidden = false;
-            }).catch(function (e) { toast('재발급 실패: ' + e.message, true); });
-          } }, '토큰 재발급'),
-          c.revoked ? null : h('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: function () {
-            if (!confirm(collectorLabel(c) + '을(를) 폐기할까요? 이 기기는 더 이상 수집 데이터를 보낼 수 없습니다.')) return;
-            api('POST', '/collectors/' + encodeURIComponent(c.id) + '/revoke').then(function () { invalidateCache(); toast('폐기했습니다'); loadDevices(); })
-              .catch(function (e) { toast('폐기 실패: ' + e.message, true); });
-          } }, '폐기'),
-          deleteBtn(c))));
-    });
-  }
-
-  function deleteBtn(c) {
-    return h('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: function () {
-      if (!confirm(collectorLabel(c) + '을(를) 삭제할까요? 되돌릴 수 없습니다.')) return;
-      api('DELETE', '/collectors/' + encodeURIComponent(c.id)).then(function () { invalidateCache(); toast('삭제했습니다'); loadDevices(); })
-        .catch(function (e) { toast('삭제 실패: ' + e.message, true); });
-    } }, '삭제');
-  }
-
-  function randomColor() {
-    var palette = ['#3b82f6', '#22a559', '#d97757', '#e5a00d', '#e2477e', '#0ea5a4', '#8b6cf0', '#64748b'];
-    return palette[Math.floor(Math.random() * palette.length)];
-  }
-
-  // BI and server logs are built exclusively with DOM text nodes.
-  function table(headers, rows) { return h('table',{class:'data-table'},h('thead',null,h('tr',null,headers.map(function(x){return h('th',null,x);}))),h('tbody',null,rows)); }
-  function pct(n){return (Number(n)||0).toFixed(1)+'%';}
-  function renderMetrics(m) {
-    m = m || {};
-    var k = clear($('#metric-kpis')); [['캐시 적중률 및 절감', pct(m.cache_hit_rate), fmtNum(m.cache_saved_tokens) + ' 토큰 절감'], ['평균 작업 블록 길이', fmtDur(m.avg_block_duration_sec), fmtNum(m.total_blocks) + ' 블록'], ['도구 호출 성공률', pct(m.tool_success_rate), fmtNum(m.total_tool_calls) + '회 호출 · 오류 ' + fmtNum(m.total_errors)], ['멀티 인프라 병렬도', fmtNum(m.parallelism_peak), fmtNum(m.active_collectors) + '개 기기']].forEach(function (v) { k.appendChild(h('div', { class: 'panel kpi' }, h('span', { class: 'muted' }, v[0]), h('strong', null, v[1]), h('small', { class: 'muted' }, v[2]))); });
-    var trend = clear($('#metric-trend')), days = asArray(m.daily_trend), max = Math.max.apply(null, [1].concat(days.map(function (x) { return (x.non_cache_tokens || 0) + (x.cache_read_tokens || 0); }))); days.forEach(function (x) { var bar = h('div', { class: 'trend-item', title: x.date + ' · 일반 ' + fmtNum(x.non_cache_tokens) + ' · 캐시 읽기 ' + fmtNum(x.cache_read_tokens) }); bar.appendChild(h('div', { class: 'trend-bars' }, h('div', { class: 'trend-normal', style: { height: ((x.non_cache_tokens || 0) / max * 100) + '%' } }), h('div', { class: 'trend-cache', style: { height: ((x.cache_read_tokens || 0) / max * 100) + '%' } }))); bar.appendChild(h('small', null, x.date.slice(5))); trend.appendChild(bar); });
-    var agents = clear($('#metric-agents')); asArray(m.agent_efficiency).forEach(function (a) { agents.appendChild(h('div', { class: 'metric-agent' }, h('div', { class: 'row-between' }, h('strong', null, a.agent), h('span', { class: 'mono' }, pct(a.share_pct))), h('div', { class: 'token-bar' }, h('span', { style: { width: Math.max(0, Math.min(100, a.share_pct || 0)) + '%', '--bar': agentColor(a.agent) } })), h('small', { class: 'muted' }, a.blocks + ' 블록 · ' + fmtDur(a.active_sec) + ' · 일반 ' + fmtNum(nonCache(a.tokens)) + ' · 캐시 ' + fmtNum((a.tokens || {}).cache_read) + ' · 적중 ' + pct(a.cache_hit_rate)))); });
-    var infra = clear($('#metric-infra')); infra.appendChild(table(['인프라 (IP)'].concat(Array.from({ length: 24 }, function (_, i) { return String(i).padStart(2, '0'); })).concat(['활성 시간', '토큰']), asArray(m.infra_hourly).map(function (x) { var maxHour = Math.max.apply(null, [1].concat(x.hourly_minutes || [])); return h('tr', null, h('td', null, infraPill(x.collector_name || x.collector_id, x.collector_color, x.collector_ip)), (x.hourly_minutes || []).map(function (v, i) { return h('td', { class: 'heat-cell', title: String(i) + '시 · ' + v + '분', style: { background: 'rgba(16,185,129,' + (v ? (0.15 + 0.75 * v / maxHour) : 0) + ')' } }, ' '); }), h('td', null, fmtDur(x.active_sec)), h('td', null, fmtNum(totalTokens(x.tokens)))); })));
-    var proj = clear($('#metric-projects')); proj.appendChild(table(['프로젝트', '에이전트', '블록', '활성 시간', '토큰', '도구 호출', '오류'], asArray(m.project_metrics).map(function (x) { return h('tr', null, [x.project, asArray(x.agents).join(', '), x.blocks, fmtDur(x.active_sec), fmtNum(totalTokens(x.tokens)), x.tool_calls, x.errors].map(function (v) { return h('td', null, v); })); })));
-  }
-
-  function loadMetrics(force) {
-    var forceRefresh = force === true;
-    var params = { days: state.metricDays || 14, collector: $('#metric-collector').value, agent: $('#metric-agent').value };
-    $all('#metric-period button').forEach(function (b) { b.setAttribute('aria-pressed', String(Number(b.dataset.days) === params.days)); });
-    var seq = ++state.metricSeq;
-    var path = '/metrics' + qs(params);
-    return cachedGet(path, CACHE_TTL_DATA, {
-      force: forceRefresh,
-      onRefresh: function (fresh) {
-        if (seq === state.metricSeq && state.tab === 'analytics' && !$('#analytics-bi').hidden) renderMetrics(fresh);
-      }
-    }).then(function (m) {
-      if (seq !== state.metricSeq) return;
-      renderMetrics(m);
-    }).catch(function (e) { if (seq === state.metricSeq) toast('메트릭 조회 실패: ' + e.message, true); });
-  }
-  function loadLogs(){
-    clearInterval(state.logTimer); if($('#log-auto').checked && state.tab==='analytics' && !$('#analytics-logs').hidden)state.logTimer=setInterval(loadLogs,5000);
-    return api('GET','/logs'+qs({level:state.logLevel||'',event:$('#log-event').value,q:$('#log-q').value.trim(),limit:200})).then(function(r){
-      var levels=clear($('#log-levels'));['ALL','INFO','WARN','ERROR','DEBUG'].forEach(function(level){var count=level==='ALL'?r.total_buffered:(r.counts||{})[level]||0;levels.appendChild(h('button',{class:'btn',type:'button','aria-pressed':String((state.logLevel||'ALL')===level),onclick:function(){state.logLevel=level==='ALL'?'':level;loadLogs();}},level+' '+count));});
-      var rows=[];asArray(r.entries).forEach(function(entry){var detail=h('tr',{hidden:true},h('td',{colspan:5},h('pre',null,JSON.stringify(entry.attrs||{},null,2))));var row=h('tr',{class:'log-row',tabindex:'0',onclick:function(){detail.hidden=!detail.hidden;},onkeydown:function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();detail.hidden=!detail.hidden;}}},h('td',null,entry.seq),h('td',null,entry.time),h('td',null,h('span',{class:'badge'},entry.level)),h('td',null,entry.msg),h('td',null,Object.entries(entry.attrs||{}).map(function(v){return v[0]+'='+String(v[1]);}).join(' · ')));rows.push(row,detail);});clear($('#log-table')).appendChild(table(['#Seq','시각','레벨','이벤트','핵심 속성'],rows));
-    }).catch(function(e){toast('로그 조회 실패: '+e.message,true);});
   }
 
   // ---------------------------------------------------------------- settings
@@ -1344,6 +1976,7 @@
     api('PUT', '/settings', body).then(function (s) {
       invalidateCache();
       if (s && typeof s === 'object' && s.timezone) state.settings = s;
+      initGap();
       $('#settings-status').textContent = '저장했습니다.';
       toast('설정을 저장했습니다');
       loadSettingsForm();
@@ -1366,22 +1999,21 @@
     off.hidden = true;
     form.hidden = false;
     var src = a.password_source;
-    var info = src === 'db' ? { text: '웹 UI 설정 비밀번호 사용 중', color: 'var(--s-online)' }
-      : src === 'env' ? { text: '초기 환경변수 비밀번호 사용 중 — 변경 권장', color: 'var(--s-delayed)' }
-      : src === 'none' ? { text: '설정된 비밀번호 없음', color: 'var(--s-error)' }
+    var info = src === 'db' ? { text: '웹 UI 설정 비밀번호 사용 중', color: STATUS.online.color }
+      : src === 'env' ? { text: '초기 환경변수 비밀번호 사용 중 — 변경 권장', color: STATUS.delayed.color }
+      : src === 'none' ? { text: '설정된 비밀번호 없음', color: STATUS.error.color }
       : null;
+    badge.hidden = !info;
     if (info) {
       badge.textContent = info.text;
       badge.style.setProperty('--badge', info.color);
-      badge.hidden = false;
-    } else {
-      badge.hidden = true;
     }
   }
 
   function refreshAuthStatus() {
     return api('GET', '/auth/status').then(function (s) {
       if (s) state.auth = s;
+      syncLogoutButton();
       renderPasswordCard();
     }).catch(function () { renderPasswordCard(); });
   }
@@ -1412,128 +2044,133 @@
     }).then(function () { btn.disabled = false; });
   }
 
-  // ---------------------------------------------------------------- theme / modals
-  function toggleTheme() {
-    var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', cur);
-    try { localStorage.setItem('agentlog.theme', cur); } catch (e) {}
+  // ---------------------------------------------------------------- refresh
+  function refreshCurrent() {
+    invalidateCache();
+    loadCollectors().catch(function () {});
+    if (state.tab === 'calendar') { loadCalendar(true); renderMiniCalendar(); }
+    else if (state.tab === 'journal') { loadActivity(true); loadJournal(true); }
+    else if (state.tab === 'analytics') { if (logsVisible()) loadLogs(); else loadMetrics(true); }
+    else loadTab(state.tab);
   }
-  function closeOverlay(id) { $('#' + id).hidden = true; }
 
   // ---------------------------------------------------------------- wiring
   var debounceTimer = null;
   function debounced(fn, ms) { clearTimeout(debounceTimer); debounceTimer = setTimeout(fn, ms); }
+  function initGap() {
+    var gap = Math.min(60, Math.max(5, (state.settings && state.settings.idle_gap_minutes) || 15));
+    $('#cal-gap').value = gap;
+    $('#cal-gap-out').textContent = $('#cal-gap').value + '분';
+  }
+
+  function onAction(act, el) {
+    if (act === 'refresh') refreshCurrent();
+    else if (act === 'journal-copy') copyText(journalMarkdown());
+    else if (act === 'journal-export') journalExport();
+    else if (act === 'journal-export-csv') journalQuickExport('csv', el);
+    else if (act === 'journal-export-xlsx') journalQuickExport('xlsx', el);
+    else if (act === 'open-export') openExportModal({ preset: '7d' });
+    else if (act === 'open-export-current') exportCurrent();
+    else if (act === 'open-export-journal') exportCurrent('journal');
+    else if (act === 'open-export-bi') exportCurrent('analytics');
+  }
 
   function wire() {
-    $all('.tab').forEach(function (b) { b.addEventListener('click', function () { setTab(b.dataset.tab, true); }); });
+    $all('.nav-item').forEach(function (a) {
+      a.addEventListener('click', function (e) {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+        e.preventDefault();
+        setTab(a.dataset.tab, true);
+      });
+    });
     window.addEventListener('popstate', function () { setTab(tabFromLocation(), false); });
-    $('#theme-toggle').addEventListener('click', toggleTheme);
-    $('#mobile-menu').addEventListener('click',function(){ $('#sidebar').classList.toggle('open'); });
-    $('#sidebar-collapse').addEventListener('click',function(){document.body.classList.toggle('sidebar-collapsed');});
-    $all('.journal-calendar-view').forEach(function(b){b.addEventListener('click',function(){state.calDate=new Date(($('#j-date').value || todayISO())+'T12:00:00');state.calView=b.dataset.view;setTab('calendar',true);});});
-    $all('.cal-view').forEach(function(b){b.addEventListener('click',function(){if(b.dataset.view==='day'){ $('#j-date').value=localISO(state.calDate || new Date());setTab('journal',true);return;}state.calView=b.dataset.view;updateRange();fetchBlocks();});});
-    function moveCalendar(n){var d=state.calDate || new Date();state.calDate=state.calView==='month'?new Date(d.getFullYear(),d.getMonth()+n,1):new Date(d.getFullYear(),d.getMonth(),d.getDate()+n*7);updateRange();fetchBlocks();}
-    $('#cal-prev').addEventListener('click',function(){moveCalendar(-1);}); $('#cal-next').addEventListener('click',function(){moveCalendar(1);}); $('#cal-today').addEventListener('click',function(){state.calDate=new Date();updateRange();fetchBlocks();});
+    $('#mobile-menu').addEventListener('click', openSidebar);
+    $('#sidebar-backdrop').addEventListener('click', closeSidebar);
+    $('#theme-toggle-btn').addEventListener('click', toggleTheme);
+    $('#mobile-theme-btn').addEventListener('click', toggleTheme);
+    $('#logout-btn').addEventListener('click', onLogout);
+    $('#login-form').addEventListener('submit', onLogin);
+
+    $('#nav-prev').addEventListener('click', function () { movePeriod(-1); });
+    $('#nav-next').addEventListener('click', function () { movePeriod(1); });
+    $('#nav-today').addEventListener('click', goToday);
+    $all('#view-switcher button').forEach(function (b) { b.addEventListener('click', function () { switchView(b.dataset.view); }); });
+    $('#mini-prev').addEventListener('click', function () { state.miniMonth = shiftMonth(state.miniMonth + '-01', -1).slice(0, 7); renderMiniCalendar(); });
+    $('#mini-next').addEventListener('click', function () { state.miniMonth = shiftMonth(state.miniMonth + '-01', 1).slice(0, 7); renderMiniCalendar(); });
+
+    document.addEventListener('click', function (e) {
+      var c = e.target.closest('[data-close]');
+      if (c) closeOverlay(c.getAttribute('data-close'));
+      var a = e.target.closest('[data-action]');
+      if (a) onAction(a.getAttribute('data-action'), a);
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') { closeOverlay('export-modal'); closeOverlay('block-modal'); closeOverlay('drawer'); closeSidebar(); }
+      else if (e.key === 'Tab') trapFocus(e);
+      else if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.code === 'KeyL' || String(e.key).toLowerCase() === 'l')) { e.preventDefault(); toggleTheme(); }
+    });
+
+    // Calendar filters.
+    var gap = $('#cal-gap');
+    gap.addEventListener('input', function () {
+      $('#cal-gap-out').textContent = gap.value + '분';
+      debounced(loadCalendar, 200);
+    });
+    $('#cal-collector').addEventListener('change', function () { loadCalendar(); });
+    $('#cal-agent').addEventListener('change', function () { setOnlyAgent($('#cal-agent').value); });
+    $('#cal-project').addEventListener('input', function () { debounced(loadCalendar, 400); });
+
+    // Journal filters.
+    $('#journal-filters').addEventListener('submit', function (e) { e.preventDefault(); loadJournal(); });
+    $('#j-date').addEventListener('change', function () {
+      if (!parseISO($('#j-date').value) || $('#j-date').value < '2000-01-01') return; // half-typed year
+      selectDate($('#j-date').value);
+      loadTab('journal');
+    });
+    $('#j-collector').addEventListener('change', function () { loadJournal(); });
+    $('#j-agent').addEventListener('change', function () { loadJournal(); });
+    $('#j-q').addEventListener('input', function () { debounced(loadJournal, 300); });
+
+    // Analytics.
     $all('.analytics-tab').forEach(function (b) {
       b.addEventListener('click', function () {
         var logs = b.dataset.panel === 'logs';
         $all('.analytics-tab').forEach(function (x) { x.setAttribute('aria-pressed', String(x === b)); });
         $('#analytics-bi').hidden = logs;
         $('#analytics-logs').hidden = !logs;
+        // Period and metric filters do not apply to the server log.
+        ['#metric-period', '#metric-collector', '#metric-agent'].forEach(function (sel) { $(sel).hidden = logs; });
         clearInterval(state.logTimer);
         if (logs) loadLogs();
         else loadMetrics();
       });
     });
-    $all('#metric-period button').forEach(function(b){b.addEventListener('click',function(){state.metricDays=Number(b.dataset.days);loadMetrics();});});
-    $('#metric-agent').addEventListener('change',loadMetrics);$('#metric-collector').addEventListener('change',loadMetrics);
-    $('#log-event').addEventListener('change',loadLogs);$('#log-q').addEventListener('input',function(){debounced(loadLogs,250);});$('#log-refresh').addEventListener('click',loadLogs);$('#log-auto').addEventListener('change',loadLogs);
-    $('#logout-btn').addEventListener('click', onLogout);
-    $('#login-form').addEventListener('submit', onLogin);
-
-    document.addEventListener('click', function (e) {
-      var c = e.target.closest('[data-close]');
-      if (c) closeOverlay(c.getAttribute('data-close'));
-      var a = e.target.closest('[data-action]');
-      if (!a) return;
-      var act = a.getAttribute('data-action');
-      if (act === 'refresh-dashboard') { invalidateCache(); loadDashboard(); }
-      else if (act === 'refresh-calendar') { invalidateCache('/blocks'); invalidateCache('/activity-days'); loadHistory('calendar', true); fetchBlocks(true); }
-      else if (act === 'refresh-journal') { invalidateCache('/journal'); invalidateCache('/activity-days'); loadHistory('journal', true); loadJournal(null, true); }
-      else if (act === 'refresh-analytics') {
-        if (!$('#analytics-logs').hidden) loadLogs();
-        else { invalidateCache('/metrics'); loadMetrics(true); }
-      }
-      else if (act === 'pair-code') issuePairCode();
-      else if (act === 'journal-copy') copyText(journalMarkdown());
-      else if (act === 'journal-export') journalExport();
-      else if (act === 'journal-export-csv') journalQuickExport('csv', a);
-      else if (act === 'journal-export-xlsx') journalQuickExport('xlsx', a);
-      else if (act === 'open-export') openExportModal({ preset: '7d' });
-      else if (act === 'open-export-cal') {
-        if (!state.calRange) updateRange();
-        var endIncl = new Date(state.calRange.end.getFullYear(), state.calRange.end.getMonth(), state.calRange.end.getDate() - 1);
-        openExportModal({
-          from: localISO(state.calRange.start),
-          to: localISO(endIncl),
-          collector: $('#cal-collector').value,
-          agent: $('#cal-agent').value,
-          project: $('#cal-project').value.trim(),
-          idle_gap: $('#cal-gap').value
-        });
-      } else if (act === 'open-export-journal') {
-        var jDate = $('#j-date').value || todayISO();
-        openExportModal({
-          from: jDate,
-          to: jDate,
-          collector: $('#j-collector').value,
-          agent: $('#j-agent').value,
-          q: $('#j-q').value.trim()
-        });
-      } else if (act === 'open-export-bi') {
-        var biDays = state.metricDays || 14;
-        var biTo = todayISO();
-        openExportModal({
-          from: shiftISO(biTo, -(biDays - 1)),
-          to: biTo,
-          collector: $('#metric-collector').value,
-          agent: $('#metric-agent').value
-        });
-      }
-    });
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') { closeOverlay('export-modal'); closeOverlay('block-modal'); closeOverlay('drawer'); }
-    });
-
-    $all('#exp-presets .exp-preset').forEach(function (b) {
-      b.addEventListener('click', function () { applyExportPreset(b.dataset.preset); });
-    });
-    ['#exp-from', '#exp-to'].forEach(function (sel) {
-      var el = $(sel);
-      if (!el) return;
-      el.addEventListener('change', function () {
-        $all('#exp-presets .exp-preset').forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
-        updateExportRangeInfo();
+    $all('#metric-period button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        state.metricDays = Number(b.dataset.days);
+        state.metricOffset = 0;
+        renderHeader();
+        loadMetrics();
       });
+    });
+    $('#metric-agent').addEventListener('change', function () { loadMetrics(); });
+    $('#metric-collector').addEventListener('change', function () { loadMetrics(); });
+    $('#metric-infra-toggle').addEventListener('click', function () {
+      state.infraDetail = !state.infraDetail;
+      renderInfraMatrix(state.metrics || {});
+    });
+    $('#log-event').addEventListener('change', loadLogs);
+    $('#log-q').addEventListener('input', function () { debounced(loadLogs, 250); });
+    $('#log-refresh').addEventListener('click', loadLogs);
+    $('#log-auto').addEventListener('change', loadLogs);
+
+    // Export modal.
+    $all('#exp-presets .exp-preset').forEach(function (b) { b.addEventListener('click', function () { applyExportPreset(b.dataset.preset); }); });
+    ['#exp-from', '#exp-to'].forEach(function (sel) {
+      $(sel).addEventListener('change', function () { markPreset(''); updateExportRangeInfo(); });
     });
     $('#exp-btn-xlsx').addEventListener('click', function (e) { submitExportModal('xlsx', e.currentTarget); });
     $('#exp-btn-csv').addEventListener('click', function (e) { submitExportModal('csv', e.currentTarget); });
-
-    // Calendar filters: idle gap slider refetches immediately on change.
-    var gap = $('#cal-gap');
-    gap.addEventListener('input', function () {
-      $('#cal-gap-out').textContent = gap.value + '분';
-      debounced(fetchBlocks, 150);
-    });
-    gap.addEventListener('change', fetchBlocks);
-    $('#cal-collector').addEventListener('change', fetchBlocks);
-    $('#cal-agent').addEventListener('change', fetchBlocks);
-    $('#cal-project').addEventListener('input', function () { debounced(fetchBlocks, 400); });
-
-    $('#journal-filters').addEventListener('submit', loadJournal);
-    $('#j-date').addEventListener('change', loadJournal);
-    $('#j-collector').addEventListener('change', loadJournal);
-    $('#j-agent').addEventListener('change', loadJournal);
 
     $('#pair-form').addEventListener('submit', issuePairCode);
     $('#settings-form').addEventListener('submit', saveSettings);
@@ -1541,13 +2178,28 @@
   }
 
   function boot() {
+    loadVersion();
     loadSettings().catch(function () {}).then(function () {
-      setTab(tabFromLocation(), false);
+      // The configured timezone decides what "today" means.
+      selectDate(todayISO());
+      initGap();
+      renderLegend({}, '');
+      loadCollectors().catch(function () {});
+      var tab = tabFromLocation();
+      if (location.pathname.indexOf('/dashboard') === 0) history.replaceState({ tab: tab }, '', '/devices');
+      setTab(tab, false);
+      clearInterval(state.fleetTimer);
+      state.fleetTimer = setInterval(function () {
+        if (document.hidden || (state.auth.mode === 'password' && !state.auth.authenticated)) return;
+        if (state.tab === 'devices') loadDevices(true);
+        else loadCollectors().catch(function () {});
+      }, 30000);
     });
   }
 
   document.addEventListener('DOMContentLoaded', function () {
     fillAgentSelects();
+    syncThemeControls();
     wire();
     checkAuth().then(function (ok) { if (ok) boot(); });
   });
