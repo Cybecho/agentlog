@@ -37,6 +37,8 @@ const (
 	defaultDataDir     = "./data"
 	defaultAuthMode    = server.AuthPassword
 	defaultProxyHeader = "X-Forwarded-User"
+	defaultLogFormat   = "text"
+	defaultLogLevel    = "info"
 	dbFileName         = "agentlog.db"
 	healthcheckTimeout = 3 * time.Second
 )
@@ -49,11 +51,13 @@ type appConfig struct {
 	AdminPassword      string
 	ProxyUserHeader    string
 	AutoApprovePairing bool
+	LogFormat          string
+	LogLevel           string
 }
 
 func (c appConfig) dbPath() string { return filepath.Join(c.DataDir, dbFileName) }
 
-func (c appConfig) serverConfig() server.Config {
+func (c appConfig) serverConfig(log *slog.Logger) server.Config {
 	return server.Config{
 		ListenAddr:         c.ListenAddr,
 		AuthMode:           c.AuthMode,
@@ -61,6 +65,7 @@ func (c appConfig) serverConfig() server.Config {
 		ProxyUserHeader:    c.ProxyUserHeader,
 		AutoApprovePairing: c.AutoApprovePairing,
 		Version:            version,
+		Logger:             log,
 	}
 }
 
@@ -95,9 +100,48 @@ func parseBool(v string) bool {
 	}
 }
 
+func parseLogLevel(v string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "info":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("invalid AGENTLOG_LOG_LEVEL %q (want debug, info, warn or error)", v)
+	}
+}
+
+func newLogger(w io.Writer, format, level string) (*slog.Logger, error) {
+	lvl, err := parseLogLevel(level)
+	if err != nil {
+		return nil, err
+	}
+	opts := &slog.HandlerOptions{Level: lvl}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "text":
+		return slog.New(slog.NewTextHandler(w, opts)), nil
+	case "json":
+		return slog.New(slog.NewJSONHandler(w, opts)), nil
+	default:
+		return nil, fmt.Errorf("invalid AGENTLOG_LOG_FORMAT %q (want text or json)", format)
+	}
+}
+
 func loadConfig(getenv func(string) string) (appConfig, error) {
 	mode, err := normalizeAuthMode(envOr(getenv, "AGENTLOG_AUTH_MODE", defaultAuthMode))
 	if err != nil {
+		return appConfig{}, err
+	}
+	logFormat := strings.ToLower(envOr(getenv, "AGENTLOG_LOG_FORMAT", defaultLogFormat))
+	if logFormat != "text" && logFormat != "json" {
+		return appConfig{}, fmt.Errorf("invalid AGENTLOG_LOG_FORMAT %q (want text or json)", logFormat)
+	}
+	logLevel := strings.ToLower(envOr(getenv, "AGENTLOG_LOG_LEVEL", defaultLogLevel))
+	if _, err := parseLogLevel(logLevel); err != nil {
 		return appConfig{}, err
 	}
 	return appConfig{
@@ -107,6 +151,8 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		AdminPassword:      getenv("AGENTLOG_ADMIN_PASSWORD"),
 		ProxyUserHeader:    envOr(getenv, "AGENTLOG_PROXY_USER_HEADER", defaultProxyHeader),
 		AutoApprovePairing: parseBool(getenv("AGENTLOG_AUTO_APPROVE_PAIRING")),
+		LogFormat:          logFormat,
+		LogLevel:           logLevel,
 	}, nil
 }
 
@@ -222,7 +268,7 @@ func serve(ctx context.Context, cfg appConfig, log *slog.Logger) error {
 	engine := blocks.NewEngine(repo)
 	sum := summarizer.New(repo, engine, summarizer.WithLogger(log))
 	webHandler := web.NewHandler()
-	srv := server.New(cfg.serverConfig(), repo, engine, sum, webHandler)
+	srv := server.New(cfg.serverConfig(log), repo, engine, sum, webHandler)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -236,7 +282,8 @@ func serve(ctx context.Context, cfg appConfig, log *slog.Logger) error {
 	}()
 
 	log.Info("agentlog-server starting", "version", version, "commit", commit,
-		"listen", cfg.ListenAddr, "db", cfg.dbPath(), "auth_mode", cfg.AuthMode)
+		"listen", cfg.ListenAddr, "db", cfg.dbPath(), "auth_mode", cfg.AuthMode,
+		"log_format", cfg.LogFormat, "log_level", cfg.LogLevel)
 	err = srv.Run(runCtx)
 	cancel()
 	wg.Wait()
@@ -275,7 +322,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
 	}
-	log := slog.New(slog.NewTextHandler(stderr, nil))
+	log, err := newLogger(stderr, cfg.LogFormat, cfg.LogLevel)
+	if err != nil {
+		fmt.Fprintln(stderr, "config:", err)
+		return 2
+	}
 	slog.SetDefault(log)
 
 	if *backup != "" {

@@ -27,7 +27,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := appConfig{ListenAddr: ":8080", DataDir: "./data", AuthMode: server.AuthPassword, ProxyUserHeader: "X-Forwarded-User"}
+	want := appConfig{ListenAddr: ":8080", DataDir: "./data", AuthMode: server.AuthPassword, ProxyUserHeader: "X-Forwarded-User", LogFormat: "text", LogLevel: "info"}
 	if cfg != want {
 		t.Fatalf("cfg=%+v want %+v", cfg, want)
 	}
@@ -52,7 +52,7 @@ func TestLoadConfigEnv(t *testing.T) {
 		cfg.AdminPassword != "pw" || cfg.ListenAddr != "127.0.0.1:9000" || cfg.DataDir != "/data" {
 		t.Fatalf("cfg=%+v", cfg)
 	}
-	sc := cfg.serverConfig()
+	sc := cfg.serverConfig(nil)
 	if sc.Version != version || sc.AuthMode != server.AuthProxyHeader || !sc.AutoApprovePairing {
 		t.Fatalf("server cfg=%+v", sc)
 	}
@@ -274,7 +274,7 @@ func TestResetPasswordFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, _ := loadConfig(env)
-	srv := server.New(cfg.serverConfig(), repo, nil, nil, nil)
+	srv := server.New(cfg.serverConfig(nil), repo, nil, nil, nil)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	login := func(pw string) int {
@@ -309,5 +309,33 @@ func TestResetPasswordFlag(t *testing.T) {
 	env2 := envMap(map[string]string{"AGENTLOG_DATA_DIR": dataDir})
 	if code := run(ctx, []string{"--reset-password"}, env2, &out, io.Discard); code != 0 || !strings.Contains(out.String(), "warning") {
 		t.Fatalf("code=%d out=%q", code, out.String())
+	}
+}
+
+func TestLogConfigAndJSONLogger(t *testing.T) {
+	cfg, err := loadConfig(envMap(map[string]string{
+		"AGENTLOG_LOG_FORMAT": "json",
+		"AGENTLOG_LOG_LEVEL":  "debug",
+	}))
+	if err != nil {
+		t.Fatalf("loadConfig json/debug: %v", err)
+	}
+	if cfg.LogFormat != "json" || cfg.LogLevel != "debug" {
+		t.Fatalf("unexpected log config: %+v", cfg)
+	}
+	var buf bytes.Buffer
+	log, err := newLogger(&buf, cfg.LogFormat, cfg.LogLevel)
+	if err != nil {
+		t.Fatalf("newLogger: %v", err)
+	}
+	log.Debug("probe", "ok", true)
+	if !strings.Contains(buf.String(), `"msg":"probe"`) {
+		t.Fatalf("expected JSON debug output, got %q", buf.String())
+	}
+	if _, err := loadConfig(envMap(map[string]string{"AGENTLOG_LOG_FORMAT": "xml"})); err == nil {
+		t.Fatal("expected invalid format error")
+	}
+	if _, err := loadConfig(envMap(map[string]string{"AGENTLOG_LOG_LEVEL": "trace"})); err == nil {
+		t.Fatal("expected invalid level error")
 	}
 }

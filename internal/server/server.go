@@ -23,6 +23,7 @@ type Config struct {
 	ProxyUserHeader    string // e.g. "Tailscale-User-Login"
 	AutoApprovePairing bool
 	Version            string
+	Logger             *slog.Logger
 }
 
 // Server is the AgentLog HTTP API server.
@@ -61,13 +62,17 @@ func New(cfg Config, repo store.Repository, engine *blocks.Engine, sum *summariz
 	if engine == nil {
 		engine = blocks.NewEngine(repo)
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	s := &Server{
 		cfg:    cfg,
 		repo:   repo,
 		engine: engine,
 		sum:    sum,
 		web:    webHandler,
-		log:    slog.Default(),
+		log:    logger,
 		now:    time.Now,
 	}
 	clock := func() time.Time { return s.now() }
@@ -120,7 +125,7 @@ func (s *Server) routes() {
 		s.web.ServeHTTP(w, r)
 	})
 	s.mux = m
-	s.handler = s.recoverer(securityHeaders(m))
+	s.handler = s.recoverer(s.accessLogger(securityHeaders(m)))
 }
 
 // Handler returns the root HTTP handler.

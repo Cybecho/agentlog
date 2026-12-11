@@ -105,6 +105,7 @@ func (s *Summarizer) SummarizeBlock(ctx context.Context, b protocol.WorkBlock) (
 	if !IsEnabled(cfg) {
 		return Result{Status: protocol.LLMStatusNone}, ErrDisabled
 	}
+	start := s.now()
 	summary, notes, callErr := s.call(ctx, cfg, b)
 	rec := store.BlockSummary{
 		BlockID:      b.BlockID,
@@ -123,6 +124,15 @@ func (s *Summarizer) SummarizeBlock(ctx context.Context, b protocol.WorkBlock) (
 	defer cancel()
 	if err := s.repo.UpsertBlockSummary(saveCtx, rec); err != nil {
 		return Result{}, fmt.Errorf("summarizer: save: %w", err)
+	}
+	durMs := s.now().Sub(start).Milliseconds()
+	if durMs < 0 {
+		durMs = 0
+	}
+	if callErr != nil {
+		s.log.Warn("summarizer.block_failed", "block_id", b.BlockID, "model", cfg.Model, "duration_ms", durMs, "err", callErr)
+	} else {
+		s.log.Info("summarizer.block_done", "block_id", b.BlockID, "model", cfg.Model, "duration_ms", durMs)
 	}
 	return Result{Status: rec.Status, LLMSummary: rec.LLMSummary, LLMNotes: rec.LLMNotes}, callErr
 }
@@ -340,6 +350,7 @@ func (s *Summarizer) RunOnce(ctx context.Context, from, to time.Time) (int, erro
 	}
 	cutoff := s.now().Add(-7 * 24 * time.Hour).Unix()
 	n := 0
+	succeeded, failed := 0, 0
 	for _, b := range resp.Blocks {
 		if ctx.Err() != nil {
 			return n, ctx.Err()
@@ -351,9 +362,14 @@ func (s *Summarizer) RunOnce(ctx context.Context, from, to time.Time) (int, erro
 			continue
 		}
 		n++
-		if _, err := s.SummarizeBlock(ctx, b); err != nil && ctx.Err() == nil {
-			s.log.Warn("block summary failed", "block_id", b.BlockID, "err", err)
+		if _, err := s.SummarizeBlock(ctx, b); err != nil {
+			failed++
+		} else {
+			succeeded++
 		}
+	}
+	if n > 0 {
+		s.log.Info("summarizer.batch_done", "attempted", n, "succeeded", succeeded, "failed", failed, "model", st.LLM.Model)
 	}
 	return n, nil
 }

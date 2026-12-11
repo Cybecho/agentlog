@@ -42,6 +42,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.loginLimiter.allow(clientIP(r)) {
+		s.log.Warn("auth.login_rate_limited", "remote_ip", clientIP(r))
 		s.writeError(w, r, errRateLimited)
 		return
 	}
@@ -58,10 +59,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !creds.checkPassword(body.Password) {
+		s.log.Warn("auth.login_failed", "remote_ip", clientIP(r))
 		s.writeError(w, r, errInvalidLogin)
 		return
 	}
 	s.setSessionCookie(w, r, creds.key, "admin")
+	s.log.Info("auth.login", "user", "admin", "remote_ip", clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": s.cfg.AuthMode, "authenticated": true, "user": "admin"})
 }
 
@@ -90,6 +93,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		user = "admin"
 	}
 	s.setSessionCookie(w, r, secretCookieKey(a.CookieSecret), user)
+	s.log.Info("auth.password_changed", "user", user, "remote_ip", clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated_at": a.UpdatedAt})
 }
 
@@ -109,6 +113,7 @@ func (s *Server) handlePairCode(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	s.log.Info("pairing.code_created", "name", resp.Name, "auto_approve", resp.AutoApprove, "expires_at", resp.ExpiresAt, "remote_ip", clientIP(r))
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -124,9 +129,11 @@ func (s *Server) handlePairRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.svc.registerCollector(r.Context(), req)
 	if err != nil {
+		s.log.Warn("pairing.register_failed", "hostname", req.Hostname, "remote_ip", clientIP(r), "err", err)
 		s.writeError(w, r, err)
 		return
 	}
+	s.log.Info("pairing.registered", "collector_id", resp.CollectorID, "hostname", req.Hostname, "os", req.OS, "arch", req.Arch, "approved", resp.Approved, "remote_ip", clientIP(r))
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -159,31 +166,38 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	s.log.Info("collector.approved", "collector_id", info.ID, "name", info.Name)
 	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.revokeCollector(r.Context(), r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	if err := s.svc.revokeCollector(r.Context(), id); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
+	s.log.Info("collector.revoked", "collector_id", id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
-	resp, err := s.svc.rotateToken(r.Context(), r.PathValue("id"))
+	id := r.PathValue("id")
+	resp, err := s.svc.rotateToken(r.Context(), id)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
+	s.log.Info("collector.token_rotated", "collector_id", id)
 	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteCollector(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.deleteCollector(r.Context(), r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	if err := s.svc.deleteCollector(r.Context(), id); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
+	s.log.Info("collector.deleted", "collector_id", id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -196,8 +210,10 @@ func bearerToken(r *http.Request) string {
 }
 
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
+	start := s.now()
 	c, err := s.svc.authenticateCollector(r.Context(), bearerToken(r))
 	if err != nil {
+		s.log.Warn("ingest.auth_failed", "remote_ip", clientIP(r), "err", err)
 		s.writeError(w, r, err)
 		return
 	}
@@ -211,6 +227,18 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	attrs := []any{
+		"collector_id", c.ID,
+		"collector_name", c.Name,
+		"sessions_accepted", resp.AcceptedSessions,
+		"sessions_stale", resp.IgnoredStaleSessions,
+		"events_accepted", resp.AcceptedEvents,
+		"duration_ms", durationMillis(start, s.now()),
+	}
+	if req.Heartbeat != nil {
+		attrs = append(attrs, "outbox_pending", req.Heartbeat.OutboxPending, "paused", req.Heartbeat.Paused)
+	}
+	s.log.Info("ingest.accepted", attrs...)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -255,6 +283,7 @@ func (s *Server) handleResummarize(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	s.log.Info("summarizer.manual", "block_id", r.PathValue("block_id"), "status", res.Status)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -283,6 +312,13 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	s.log.Info("settings.updated",
+		"timezone", st.Timezone,
+		"idle_gap_minutes", st.IdleGapMinutes,
+		"llm_enabled", st.LLM.Enabled,
+		"llm_model", st.LLM.Model,
+		"llm_schedule", st.LLM.Schedule,
+	)
 	writeJSON(w, http.StatusOK, st)
 }
 
