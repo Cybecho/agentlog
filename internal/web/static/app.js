@@ -252,13 +252,16 @@
       loadDashboard();
       state.dashTimer = setInterval(loadDashboard, 30000);
     } else if (tab === 'calendar') {
+      loadHistory('calendar');
       ensureCollectors().then(initCalendar);
     } else if (tab === 'journal') {
+      loadHistory('journal');
       ensureCollectors().then(loadJournal);
     } else if (tab === 'devices') {
       loadDevices();
     } else if (tab === 'settings') {
       loadSettingsForm();
+      refreshAuthStatus();
     }
   }
 
@@ -397,6 +400,37 @@
     });
   }
 
+  // Historical navigation is optional: older servers may not provide this endpoint.
+  function loadHistory(view) {
+    var box = $('#' + (view === 'calendar' ? 'cal' : 'journal') + '-history');
+    box.hidden = true;
+    api('GET', '/activity-days?months=6').then(function (r) {
+      var days = asArray(r && r.days).filter(function (d) { return /^\d{4}-\d{2}-\d{2}$/.test(d.date); }).sort(function (a, b) { return a.date.localeCompare(b.date); });
+      if (!days.length) return;
+      clear(box);
+      var months = [];
+      days.forEach(function (d) { var m = d.date.slice(0, 7); if (months.indexOf(m) < 0) months.push(m); });
+      var select = h('select', { 'aria-label': '활동 월 선택' });
+      months.slice().reverse().forEach(function (m) { select.appendChild(h('option', { value: m }, m)); });
+      var heat = h('div', { class: 'history-heatmap', 'aria-label': '활동 일자' });
+      function navigate(date) {
+        if (view === 'journal') { $('#j-date').value = date; loadJournal(); }
+        else if (state.calendar) { state.calendar.changeView('timeGridWeek', date); }
+        else { state.calTarget = date; state.calRange = weekRange(new Date(date + 'T12:00:00')); fetchBlocks(); }
+      }
+      function renderDays() {
+        clear(heat);
+        days.filter(function (d) { return d.date.slice(0, 7) === select.value; }).forEach(function (d) {
+          var level = Math.min(4, Math.max(1, Math.ceil(Math.log2((d.events || 0) + 1))));
+          heat.appendChild(h('button', { class: 'history-day level-' + level, type: 'button', title: d.date + ' · ' + d.events + '개 이벤트', 'aria-label': d.date + ' 활동 보기', onclick: function () { navigate(d.date); } }, d.date.slice(8)));
+        });
+      }
+      select.addEventListener('change', function () { renderDays(); var first = days.filter(function (d) { return d.date.slice(0, 7) === select.value; })[0]; if (first) navigate(first.date); });
+      box.appendChild(h('span', { class: 'small' }, '기록 기간: ' + days[0].date + ' ~ ' + days[days.length - 1].date + ' · 총 ' + days.length + '일 활동'));
+      box.appendChild(select); box.appendChild(heat); renderDays(); box.hidden = false;
+    }).catch(function () { box.hidden = true; });
+  }
+
   // ---------------------------------------------------------------- calendar
   function loadFullCalendar() {
     if (window.FullCalendar) { state.fcStatus = 'ready'; return Promise.resolve(true); }
@@ -440,6 +474,7 @@
         $('#calendar').hidden = false;
         state.calendar = new window.FullCalendar.Calendar($('#calendar'), {
           initialView: 'timeGridWeek',
+          initialDate: state.calTarget || undefined,
           locale: 'ko',
           firstDay: 1,
           nowIndicator: true,
@@ -736,13 +771,14 @@
   function pairCommands(code) {
     var origin = location.origin;
     return [
-      ['Linux / macOS', 'agentlog pair ' + origin + ' ' + code],
-      ['Windows (PowerShell)', 'agentlog.exe pair ' + origin + ' ' + code]
+      ['Linux / macOS', 'curl -fsSL ' + origin + '/install.sh | sh -s -- ' + code],
+      ['Windows (PowerShell)', '$env:AGENTLOG_CODE="' + code + '"; irm ' + origin + '/install.ps1 | iex']
     ];
   }
 
-  function issuePairCode() {
-    api('POST', '/pairing/codes').then(function (r) {
+  function issuePairCode(e) {
+    if (e) e.preventDefault();
+    api('POST', '/pairing/codes', { name: $('#pair-name').value.trim(), color: $('#pair-color').value, auto_approve: $('#pair-auto-approve').checked }).then(function (r) {
       var box = $('#pair-result');
       box.hidden = false;
       $('#pair-code').textContent = r.code;
@@ -900,6 +936,68 @@
     }).catch(function (err) { $('#settings-status').textContent = '저장 실패: ' + err.message; });
   }
 
+  // ---------------------------------------------------------------- admin password
+  function renderPasswordCard() {
+    var a = state.auth || {};
+    var form = $('#password-form'), off = $('#pw-disabled'), badge = $('#pw-source');
+    if (a.mode !== 'password') {
+      form.hidden = true;
+      badge.hidden = true;
+      off.hidden = false;
+      off.textContent = a.mode === 'proxy_header'
+        ? '현재 인증 모드는 리버스 프록시 헤더(proxy_header)입니다. 인증은 프록시/SSO에서 관리되므로 이 화면에서 비밀번호를 변경할 수 없습니다.'
+        : '현재 인증 모드는 none(인증 없음)입니다. 비밀번호 변경이 비활성화되어 있습니다. 외부에 노출된다면 AGENTLOG_AUTH_MODE=password 사용을 권장합니다.';
+      return;
+    }
+    off.hidden = true;
+    form.hidden = false;
+    var src = a.password_source;
+    var info = src === 'db' ? { text: '웹 UI 설정 비밀번호 사용 중', color: 'var(--s-online)' }
+      : src === 'env' ? { text: '초기 환경변수 비밀번호 사용 중 — 변경 권장', color: 'var(--s-delayed)' }
+      : src === 'none' ? { text: '설정된 비밀번호 없음', color: 'var(--s-error)' }
+      : null;
+    if (info) {
+      badge.textContent = info.text;
+      badge.style.setProperty('--badge', info.color);
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
+  }
+
+  function refreshAuthStatus() {
+    return api('GET', '/auth/status').then(function (s) {
+      if (s) state.auth = s;
+      renderPasswordCard();
+    }).catch(function () { renderPasswordCard(); });
+  }
+
+  function changePassword(e) {
+    e.preventDefault();
+    var cur = $('#pw-current'), nw = $('#pw-new'), cf = $('#pw-confirm');
+    var err = $('#pw-error'), ok = $('#pw-success'), btn = $('#pw-submit');
+    err.hidden = true; ok.hidden = true;
+    var fail = function (msg, el) { err.textContent = msg; err.hidden = false; if (el) el.focus(); };
+    if (!cur.value) return fail('현재 비밀번호를 입력하세요.', cur);
+    if (!nw.value) return fail('새 비밀번호를 입력하세요.', nw);
+    if (nw.value.length < 8) return fail('새 비밀번호는 8자 이상이어야 합니다.', nw);
+    if (!cf.value) return fail('새 비밀번호 확인을 입력하세요.', cf);
+    if (nw.value !== cf.value) return fail('새 비밀번호와 확인이 일치하지 않습니다.', cf);
+    if (nw.value === cur.value) return fail('새 비밀번호가 현재 비밀번호와 같습니다.', nw);
+    btn.disabled = true;
+    api('POST', '/auth/password', { current_password: cur.value, new_password: nw.value }).then(function () {
+      cur.value = ''; nw.value = ''; cf.value = '';
+      var msg = '비밀번호가 변경되었습니다. 다른 기기의 세션은 만료되었습니다.';
+      ok.textContent = msg;
+      ok.hidden = false;
+      toast(msg);
+      return refreshAuthStatus();
+    }).catch(function (ex) {
+      fail(ex.status === 401 ? (ex.message && ex.message.indexOf('HTTP') !== 0 ? ex.message : '현재 비밀번호가 올바르지 않습니다.')
+        : (ex.message || '비밀번호 변경에 실패했습니다.'));
+    }).then(function () { btn.disabled = false; });
+  }
+
   // ---------------------------------------------------------------- theme / modals
   function toggleTheme() {
     var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
@@ -950,7 +1048,9 @@
     $('#j-collector').addEventListener('change', loadJournal);
     $('#j-agent').addEventListener('change', loadJournal);
 
+    $('#pair-form').addEventListener('submit', issuePairCode);
     $('#settings-form').addEventListener('submit', saveSettings);
+    $('#password-form').addEventListener('submit', changePassword);
   }
 
   function boot() {

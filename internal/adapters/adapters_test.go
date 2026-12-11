@@ -507,7 +507,7 @@ func TestHermesWALProfilesCumulativeAndGateway(t *testing.T) {
 		t.Fatalf("first scan tokens = %d (%d events)", got, len(res.Events))
 	}
 	tgEv := eventsFor(res, "s-tg-1")[0]
-	if tgEv.Model != "routed-model" || tgEv.EventTS != int64(t0+60) {
+	if tgEv.Model != "routed-model" || tgEv.EventTS != int64(t0+55) {
 		t.Errorf("tg event: %+v", tgEv)
 	}
 	if len(res.Snapshots) != 3 {
@@ -651,5 +651,34 @@ func TestAllAdaptersDetectAndRuntimePathOverride(t *testing.T) {
 	c := NewClaude(Options{Home: home, RuntimePaths: map[string][]string{protocol.AgentClaude: {empty + "/nope"}}})
 	if ok, _, _ := c.Detect(context.Background()); ok {
 		t.Error("override should make claude undetected")
+	}
+}
+
+func TestHermesBackfillAcrossDays(t *testing.T) {
+	home := t.TempDir()
+	db := openWALWriter(t, filepath.Join(home, ".hermes", "state.db"))
+	const start = 1767312000
+	mustExec(t, db, `INSERT INTO sessions(id, source, started_at, last_activity_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens) VALUES ('history', 'desktop', ?, ?, 101, 17, 11, 7, 5)`, start, start+2*86400)
+	for _, ts := range []int64{start, start + 30, start + 86400, start + 2*86400} {
+		mustExec(t, db, `INSERT INTO messages(session_id, role, timestamp) VALUES ('history','user',?)`, ts)
+	}
+	snaps := NewMemorySnapshots()
+	a := NewHermes(Options{Home: home, Snapshots: snaps})
+	first := scan(t, a, 0)
+	if len(first.Events) != 3 || sumTokens(first.Events) != (protocol.TokenUsage{Input: 101, Output: 17, CacheRead: 11, CacheWrite: 7, Reasoning: 5}) {
+		t.Fatalf("bad allocation: %+v", first.Events)
+	}
+	snaps.Commit(first.Snapshots)
+	again, err := a.ScanBackfill(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Events) != 3 {
+		t.Fatalf("replay: %+v", again.Events)
+	}
+	for i := range first.Events {
+		if first.Events[i].SourceEventID != again.Events[i].SourceEventID || first.Events[i].Tokens != again.Events[i].Tokens {
+			t.Fatalf("replay mismatch: %+v %+v", first.Events, again.Events)
+		}
 	}
 }

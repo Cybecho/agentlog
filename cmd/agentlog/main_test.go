@@ -163,3 +163,12 @@ func TestDoctorAndPreview(t *testing.T) {
 		t.Fatalf("unknown agent code = %d", code)
 	}
 }
+
+func TestScanDateUsageErrors(t *testing.T) {
+	for _, args := range [][]string{{"scan", "--since", "2026-02-30"}, {"scan", "--since", "2026-2-01"}, {"scan", "--full", "--since", "2026-01-01"}} {
+		var out, errOut bytes.Buffer
+		if code := run(context.Background(), args, &out, &errOut); code != 2 {
+			t.Fatalf("%v: exit %d: %s", args, code, errOut.String())
+		}
+	}
+}

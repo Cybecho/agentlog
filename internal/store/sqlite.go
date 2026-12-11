@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,7 +17,10 @@ import (
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
 )
 
-const settingsKey = "server_settings"
+const (
+	settingsKey  = "server_settings"
+	adminAuthKey = "admin_auth"
+)
 
 // SQLiteStore is the SQLite (WAL) implementation of Repository.
 type SQLiteStore struct {
@@ -265,12 +269,16 @@ func (s *SQLiteStore) DeleteCollector(ctx context.Context, id string) error {
 // ---------------------------------------------------------------- pairing
 
 // CreatePairingCode stores a new pairing code. Expired codes are purged.
-func (s *SQLiteStore) CreatePairingCode(ctx context.Context, code string, expiresAt int64) error {
+func (s *SQLiteStore) CreatePairingCode(ctx context.Context, code string, expiresAt int64, options ...PairingOptions) error {
+	opt := PairingOptions{AutoApprove: true}
+	if len(options) > 0 {
+		opt = options[0]
+	}
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM pairing_codes WHERE expires_at < ?`, s.now().Add(-24*time.Hour).Unix()); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO pairing_codes(code, expires_at) VALUES (?, ?)`, code, expiresAt)
+		_, err := tx.ExecContext(ctx, `INSERT INTO pairing_codes(code, expires_at, name, color, auto_approve) VALUES (?, ?, ?, ?, ?)`, code, expiresAt, opt.Name, opt.Color, b2i(opt.AutoApprove))
 		if err != nil && isConstraintErr(err) {
 			return ErrDuplicateKey
 		}
@@ -290,7 +298,9 @@ func (s *SQLiteStore) RegisterCollectorWithCode(ctx context.Context, code string
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		var expiresAt int64
 		var usedAt sql.NullInt64
-		err := tx.QueryRowContext(ctx, `SELECT expires_at, used_at FROM pairing_codes WHERE code = ?`, code).Scan(&expiresAt, &usedAt)
+		var name, color string
+		var autoApprove bool
+		err := tx.QueryRowContext(ctx, `SELECT expires_at, used_at, name, color, auto_approve FROM pairing_codes WHERE code = ?`, code).Scan(&expiresAt, &usedAt, &name, &color, &autoApprove)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrInvalidCode
 		}
@@ -310,6 +320,13 @@ func (s *SQLiteStore) RegisterCollectorWithCode(ctx context.Context, code string
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrCodeUsed
 		}
+		if name != "" {
+			c.Name = name
+		}
+		if color != "" {
+			c.Color = color
+		}
+		c.Approved = c.Approved || autoApprove
 		if c.CreatedAt == 0 {
 			c.CreatedAt = now
 		}
@@ -668,6 +685,52 @@ func (s *SQLiteStore) SaveSettings(ctx context.Context, st protocol.ServerSettin
 	return err
 }
 
+// ---------------------------------------------------------------- admin auth
+
+// GetAdminAuth returns the stored admin credentials or ErrNotFound.
+func (s *SQLiteStore) GetAdminAuth(ctx context.Context) (AdminAuth, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM settings WHERE key = ?`, adminAuthKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AdminAuth{}, ErrNotFound
+	}
+	if err != nil {
+		return AdminAuth{}, err
+	}
+	var a AdminAuth
+	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return AdminAuth{}, fmt.Errorf("store: decode admin auth: %w", err)
+	}
+	return a, nil
+}
+
+// SaveAdminAuth stores admin credentials, replacing any previous record.
+func (s *SQLiteStore) SaveAdminAuth(ctx context.Context, a AdminAuth) error {
+	if a.PasswordHash == "" || a.CookieSecret == "" {
+		return errors.New("store: admin auth requires password hash and cookie secret")
+	}
+	if a.UpdatedAt == 0 {
+		a.UpdatedAt = s.now().Unix()
+	}
+	b, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO settings(key, value_json, updated_at) VALUES (?,?,?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		adminAuthKey, string(b), a.UpdatedAt)
+	return err
+}
+
+// DeleteAdminAuth removes stored admin credentials (env password applies again).
+func (s *SQLiteStore) DeleteAdminAuth(ctx context.Context) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, adminAuthKey)
+	if err != nil {
+		return err
+	}
+	return requireAffected(res)
+}
+
 // ---------------------------------------------------------------- backup
 
 // BackupTo writes a consistent online snapshot of the database to dstPath
@@ -685,4 +748,50 @@ func (s *SQLiteStore) BackupTo(ctx context.Context, dstPath string) error {
 		return fmt.Errorf("store: backup: %w", err)
 	}
 	return nil
+}
+
+// ActivityDays aggregates timestamps in Go so IANA timezone and DST rules apply.
+func (s *SQLiteStore) ActivityDays(ctx context.Context, from, to int64, loc *time.Location) (int64, int64, []protocol.ActivityDay, error) {
+	var first, last int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(event_ts),0), COALESCE(MAX(event_ts),0) FROM usage_events`).Scan(&first, &last); err != nil {
+		return 0, 0, nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT event_ts, agent, input_tokens + output_tokens + reasoning_tokens, input_tokens + output_tokens + reasoning_tokens + cache_read_tokens + cache_write_tokens FROM usage_events WHERE event_ts >= ? AND event_ts < ?`, from, to)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	defer rows.Close()
+	days := map[string]*protocol.ActivityDay{}
+	agents := map[string]map[string]bool{}
+	for rows.Next() {
+		var ts, non, total int64
+		var agent string
+		if err := rows.Scan(&ts, &agent, &non, &total); err != nil {
+			return 0, 0, nil, err
+		}
+		date := time.Unix(ts, 0).In(loc).Format("2006-01-02")
+		d := days[date]
+		if d == nil {
+			d = &protocol.ActivityDay{Date: date}
+			days[date] = d
+			agents[date] = map[string]bool{}
+		}
+		d.Events++
+		d.NonCacheTokens += non
+		d.TotalTokens += total
+		agents[date][agent] = true
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, nil, err
+	}
+	out := make([]protocol.ActivityDay, 0, len(days))
+	for date, d := range days {
+		for a := range agents[date] {
+			d.Agents = append(d.Agents, a)
+		}
+		sort.Strings(d.Agents)
+		out = append(out, *d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Date < out[j].Date })
+	return first, last, out, nil
 }

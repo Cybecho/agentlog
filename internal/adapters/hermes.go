@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Cybecho/agentlog/pkg/protocol"
 )
@@ -136,6 +137,15 @@ func (s hermesSession) activity() int64 {
 
 // Scan implements Adapter.
 func (a *Hermes) Scan(ctx context.Context, sinceTS int64) (ScanResult, error) {
+	return a.scan(ctx, sinceTS, false)
+}
+
+// ScanBackfill reconstructs cumulative usage even when a snapshot exists.
+func (a *Hermes) ScanBackfill(ctx context.Context, sinceTS int64) (ScanResult, error) {
+	return a.scan(ctx, sinceTS, true)
+}
+
+func (a *Hermes) scan(ctx context.Context, sinceTS int64, backfill bool) (ScanResult, error) {
 	var h health
 	installed, dbs, mode := a.Detect(ctx)
 	h.Installed, h.Mode = installed, mode
@@ -149,7 +159,7 @@ func (a *Hermes) Scan(ctx context.Context, sinceTS int64) (ScanResult, error) {
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
-		if err := a.scanDB(ctx, dbPath, sinceTS, &res, &h, modes); err != nil {
+		if err := a.scanDB(ctx, dbPath, sinceTS, backfill, &res, &h, modes); err != nil {
 			h.fail(errorf("hermes %s: %v", a.z.HomePath(dbPath), err))
 		}
 	}
@@ -166,7 +176,7 @@ func (a *Hermes) Scan(ctx context.Context, sinceTS int64) (ScanResult, error) {
 	return res, nil
 }
 
-func (a *Hermes) scanDB(ctx context.Context, dbPath string, sinceTS int64, res *ScanResult, h *health, modes map[string]bool) error {
+func (a *Hermes) scanDB(ctx context.Context, dbPath string, sinceTS int64, backfill bool, res *ScanResult, h *health, modes map[string]bool) error {
 	db, err := openReadOnly(dbPath)
 	if err != nil {
 		return err
@@ -213,14 +223,14 @@ func (a *Hermes) scanDB(ctx context.Context, dbPath string, sinceTS int64, res *
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := a.sessionEvidence(ctx, db, dbPath, s, mcols, ucols, sinceTS, res, modes); err != nil {
+		if err := a.sessionEvidence(ctx, db, dbPath, s, mcols, ucols, sinceTS, backfill, res, modes); err != nil {
 			h.fail(errorf("hermes session %s: %v", s.id, err))
 		}
 	}
 	return nil
 }
 
-func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string, s hermesSession, mcols, ucols map[string]bool, sinceTS int64, res *ScanResult, modes map[string]bool) error {
+func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string, s hermesSession, mcols, ucols map[string]bool, sinceTS int64, backfill bool, res *ScanResult, modes map[string]bool) error {
 	acc := newAccumulator(protocol.AgentHermes, ParserHermes)
 	acc.threadID = s.id
 	acc.parentRef = s.parent
@@ -256,7 +266,7 @@ func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string,
 		return err
 	}
 	totalsChanged := !havePrev || prev != s.totals
-	if activity < sinceTS && !totalsChanged {
+	if activity < sinceTS && !totalsChanged && !backfill {
 		return nil
 	}
 
@@ -282,7 +292,7 @@ func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string,
 		a.perMessageEvents(ctx, db, s.id, model, sinceTS, res)
 	} else {
 		modes["cumulative"] = true
-		if totalsChanged {
+		if totalsChanged || backfill {
 			diff := protocol.TokenUsage{
 				Input: s.totals.Input - prev.Input, Output: s.totals.Output - prev.Output,
 				CacheRead: s.totals.CacheRead - prev.CacheRead, CacheWrite: s.totals.CacheWrite - prev.CacheWrite,
@@ -292,21 +302,36 @@ func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string,
 			diff.Input, diff.Output, diff.CacheRead, diff.CacheWrite, diff.Reasoning =
 				nonNeg(diff.Input), nonNeg(diff.Output), nonNeg(diff.CacheRead), nonNeg(diff.CacheWrite), nonNeg(diff.Reasoning)
 			newSeq := seq + 1
+			if !havePrev || backfill {
+				diff = s.totals
+			}
+			if diff.Total() > 0 && (!havePrev || backfill) && mcols["session_id"] && mcols["timestamp"] {
+				events, err := hermesBackfillEvents(ctx, db, s.id, model, diff, sinceTS)
+				if err != nil {
+					return err
+				}
+				if events != nil {
+					res.Events = append(res.Events, events...)
+					diff = protocol.TokenUsage{}
+				}
+			}
 			if diff.Total() > 0 {
 				ts := activity
 				if ts <= 0 {
 					ts = fileMTime(dbPath)
 				}
-				res.Events = append(res.Events, protocol.UsageEvent{
-					Agent:    protocol.AgentHermes,
-					ThreadID: s.id,
-					// Deterministic from the cumulative total: replaying the same snapshot is idempotent.
-					SourceEventID: fmt.Sprintf("snap:%d:%d:%d:%d:%d", s.totals.Input, s.totals.Output, s.totals.CacheRead, s.totals.CacheWrite, s.totals.Reasoning),
-					EventTS:       ts,
-					Model:         model,
-					Tokens:        diff,
-					ParserVersion: ParserHermes,
-				})
+				if ts >= sinceTS || (havePrev && !backfill) {
+					res.Events = append(res.Events, protocol.UsageEvent{
+						Agent:    protocol.AgentHermes,
+						ThreadID: s.id,
+						// Deterministic from the cumulative total: replaying the same snapshot is idempotent.
+						SourceEventID: fmt.Sprintf("snap:%d:%d:%d:%d:%d", s.totals.Input, s.totals.Output, s.totals.CacheRead, s.totals.CacheWrite, s.totals.Reasoning),
+						EventTS:       ts,
+						Model:         model,
+						Tokens:        diff,
+						ParserVersion: ParserHermes,
+					})
+				}
 			}
 			res.Snapshots = append(res.Snapshots, HermesSnapshot{DBPath: dbPath, SessionID: s.id, Tokens: s.totals, Seq: newSeq})
 		}
@@ -314,6 +339,64 @@ func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string,
 	acc.seq = activity*1000 + msgCount%1000
 	res.Sessions = append(res.Sessions, acc.meta(a.z))
 	return nil
+}
+
+// hermesBackfillEvents apportions each counter across activity buckets. A nil
+// result indicates no usable timestamps; an empty non-nil result means filtered.
+func hermesBackfillEvents(ctx context.Context, db *sql.DB, sid, model string, total protocol.TokenUsage, since int64) ([]protocol.UsageEvent, error) {
+	rows, err := db.QueryContext(ctx, `SELECT timestamp FROM messages WHERE session_id = ? AND timestamp IS NOT NULL ORDER BY timestamp`, sid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type bucket struct {
+		start, end int64
+		count      int64
+	}
+	var buckets []bucket
+	var count int64
+	for rows.Next() {
+		var value sql.NullFloat64
+		if err := rows.Scan(&value); err != nil {
+			continue
+		}
+		ts := epochFromFloat(value.Float64)
+		if !value.Valid || ts <= 0 {
+			continue
+		}
+		n := len(buckets)
+		if n == 0 || ts-buckets[n-1].end > 900 || time.Unix(ts, 0).In(time.Local).Format("2006-01-02") != time.Unix(buckets[n-1].end, 0).In(time.Local).Format("2006-01-02") || time.Unix(ts, 0).UTC().Format("2006-01-02") != time.Unix(buckets[n-1].end, 0).UTC().Format("2006-01-02") {
+			buckets = append(buckets, bucket{start: ts})
+		}
+		b := &buckets[len(buckets)-1]
+		b.end = ts
+		b.count++
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	events := make([]protocol.UsageEvent, 0, len(buckets))
+	left := total
+	share := func(v, n int64) int64 { return (v/count)*n + (v%count)*n/count }
+	for i, b := range buckets {
+		u := left
+		if i != len(buckets)-1 {
+			u = protocol.TokenUsage{Input: share(total.Input, b.count), Output: share(total.Output, b.count), CacheRead: share(total.CacheRead, b.count), CacheWrite: share(total.CacheWrite, b.count), Reasoning: share(total.Reasoning, b.count)}
+		}
+		left.Input -= u.Input
+		left.Output -= u.Output
+		left.CacheRead -= u.CacheRead
+		left.CacheWrite -= u.CacheWrite
+		left.Reasoning -= u.Reasoning
+		if b.end >= since {
+			events = append(events, protocol.UsageEvent{Agent: protocol.AgentHermes, ThreadID: sid, SourceEventID: fmt.Sprintf("hermes-backfill:%s:%d", sid, b.start), EventTS: b.end, Model: model, Tokens: u, ParserVersion: ParserHermes})
+		}
+	}
+	return events, nil
 }
 
 var hermesWriteTools = map[string]bool{"write_file": true, "edit_file": true, "patch": true, "apply_patch": true, "replace_in_file": true, "create_file": true, "str_replace": true, "write": true, "edit": true}

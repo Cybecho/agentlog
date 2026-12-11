@@ -68,6 +68,50 @@ func TestIndexRendersShell(t *testing.T) {
 	}
 }
 
+func TestPasswordChangeSection(t *testing.T) {
+	h := NewHandler()
+	body := do(t, h, http.MethodGet, "/settings").Body.String()
+	for _, want := range []string{
+		`id="password-card"`,
+		`보안 · 관리자 비밀번호 변경`,
+		`id="pw-source"`,
+		`id="pw-disabled"`,
+		`id="password-form"`,
+		`id="pw-current"`,
+		`name="current_password"`,
+		`autocomplete="current-password"`,
+		`id="pw-new"`,
+		`name="new_password"`,
+		`minlength="8"`,
+		`id="pw-confirm"`,
+		`id="pw-error"`,
+		`id="pw-success"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("settings view missing %q", want)
+		}
+	}
+	// The password form must sit inside the settings view, not the generic settings form.
+	settings := body[strings.Index(body, `id="view-settings"`):]
+	if !strings.Contains(settings, `id="password-form"`) {
+		t.Errorf("password form is not inside the settings view")
+	}
+
+	js := do(t, h, http.MethodGet, "/app.js").Body.String()
+	for _, want := range []string{
+		`'/auth/password'`,
+		`current_password:`,
+		`new_password:`,
+		`password_source`,
+		`proxy_header`,
+		`비밀번호가 변경되었습니다. 다른 기기의 세션은 만료되었습니다.`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+}
+
 func TestSPAFallback(t *testing.T) {
 	h := NewHandler()
 	for _, p := range []string{"/calendar", "/journal", "/devices/abc"} {
@@ -112,5 +156,21 @@ func TestPathTraversalStaysInEmbed(t *testing.T) {
 	rec := do(t, NewHandler(), http.MethodGet, "/../../web.go")
 	if strings.Contains(rec.Body.String(), "package web") {
 		t.Fatalf("source file leaked via traversal")
+	}
+}
+
+func TestPairingAndHistoryNavigationAssets(t *testing.T) {
+	h := NewHandler()
+	index := do(t, h, http.MethodGet, "/").Body.String()
+	for _, want := range []string{`id="pair-form"`, `id="pair-name"`, `id="pair-color"`, `id="pair-auto-approve" type="checkbox" checked`, `id="pair-countdown"`, `id="cal-history"`, `id="journal-history"`} {
+		if !strings.Contains(index, want) {
+			t.Errorf("index missing %q", want)
+		}
+	}
+	js := do(t, h, http.MethodGet, "/app.js").Body.String()
+	for _, want := range []string{`'/activity-days?months=6'`, `auto_approve:`, `'/install.sh | sh -s -- '`, `'/install.ps1 | iex'`, `state.calendar.changeView('timeGridWeek', date)`, `$('#j-date').value = date`} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing %q", want)
+		}
 	}
 }

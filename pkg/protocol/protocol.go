@@ -178,10 +178,20 @@ type IngestResponse struct {
 	ServerTime           int64 `json:"server_time"`
 }
 
+// PairCodeRequest optionally customizes a one-time pairing code issued from the Web UI.
+type PairCodeRequest struct {
+	Name        string `json:"name,omitempty"`
+	Color       string `json:"color,omitempty"`
+	AutoApprove *bool  `json:"auto_approve,omitempty"`
+}
+
 // PairCodeResponse is returned by POST /api/v1/pairing/codes (admin UI).
 type PairCodeResponse struct {
-	Code      string `json:"code"`
-	ExpiresAt int64  `json:"expires_at"`
+	Code        string `json:"code"`
+	ExpiresAt   int64  `json:"expires_at"`
+	Name        string `json:"name,omitempty"`
+	Color       string `json:"color,omitempty"`
+	AutoApprove bool   `json:"auto_approve"`
 }
 
 // PairRegisterRequest is sent by `agentlog pair <url> <code>`.
@@ -299,6 +309,23 @@ type BlocksResponse struct {
 	TokensByAgent map[string]TokenUsage `json:"tokens_by_agent"`
 	Anomalies     []WorkBlock           `json:"anomalies,omitempty"`
 	Blocks        []WorkBlock           `json:"blocks"`
+}
+
+// ActivityDay summarizes recorded agent activity on a single calendar day (in requested timezone).
+type ActivityDay struct {
+	Date           string   `json:"date"`
+	Events         int      `json:"events"`
+	NonCacheTokens int64    `json:"non_cache_tokens"`
+	TotalTokens    int64    `json:"total_tokens"`
+	Agents         []string `json:"agents,omitempty"`
+}
+
+// ActivityDaysResponse is returned by GET /api/v1/activity-days for historical navigation & heatmap.
+type ActivityDaysResponse struct {
+	Timezone string        `json:"timezone"`
+	FirstTS  int64         `json:"first_ts"`
+	LastTS   int64         `json:"last_ts"`
+	Days     []ActivityDay `json:"days"`
 }
 
 // LLMConfig configures the optional OpenAI-compatible async summarizer.

@@ -54,6 +54,7 @@
         <h1>캘린더</h1>
         <span id="cal-mode" class="muted small"></span>
       </div>
+      <div id="cal-history" class="history-bar" hidden></div>
       <form id="cal-filters" class="filter-bar" onsubmit="return false">
         <label>기기
           <select id="cal-collector"><option value="">전체</option></select>
@@ -95,6 +96,7 @@
           <button class="btn btn-ghost btn-sm" data-action="journal-export" type="button">내보내기(.md)</button>
         </div>
       </div>
+      <div id="journal-history" class="history-bar" hidden></div>
       <form id="journal-filters" class="filter-bar">
         <label>날짜 <input id="j-date" type="date"></label>
         <label>기기 <select id="j-collector"><option value="">전체</option></select></label>
@@ -112,11 +114,17 @@
       <div class="panel">
         <h2>새 기기 페어링</h2>
         <p class="muted">6자리 코드를 발급한 뒤 엣지 기기에서 아래 명령을 실행하세요.</p>
-        <button class="btn btn-primary" data-action="pair-code" type="button">6자리 페어링 코드 발급</button>
+        <form id="pair-form" class="filter-bar">
+          <label>기기 이름 (선택) <input id="pair-name" type="text" maxlength="128"></label>
+          <label>색상 <input id="pair-color" type="color" value="#3b82f6"></label>
+          <label><input id="pair-auto-approve" type="checkbox" checked> 즉시 승인 후 바로 백필 (사전 승인 1회용 코드)</label>
+          <button class="btn btn-primary" type="submit">6자리 페어링 코드 발급</button>
+        </form>
         <div id="pair-result" class="pair-result" hidden>
           <div class="pair-code" id="pair-code" aria-live="polite"></div>
           <div class="muted small">만료까지 <strong id="pair-countdown"></strong></div>
           <div class="cmd-list" id="pair-cmds"></div>
+          <p class="small">터미널에 한 줄만 붙여넣으면 설치 → 페어링 → 과거 전체 백필 → 5분 자동 타이머 등록까지 한 번에 완료됩니다. 즉시 승인을 끄면 기기를 승인한 뒤 백필을 다시 실행하세요.</p>
         </div>
       </div>
       <div class="panel">
@@ -165,6 +173,30 @@
           <span id="settings-status" class="muted small" aria-live="polite"></span>
         </div>
       </form>
+
+      <section id="password-card" class="panel settings-form" aria-labelledby="password-card-title">
+        <div class="view-head" style="margin-bottom:8px">
+          <h2 id="password-card-title">보안 · 관리자 비밀번호 변경</h2>
+          <span id="pw-source" class="badge" hidden></span>
+        </div>
+        <p id="pw-disabled" class="muted" hidden></p>
+        <form id="password-form" class="pw-form" novalidate hidden>
+          <label>현재 비밀번호
+            <input id="pw-current" name="current_password" type="password" autocomplete="current-password" required>
+          </label>
+          <label>새 비밀번호 (8자 이상)
+            <input id="pw-new" name="new_password" type="password" autocomplete="new-password" minlength="8" required>
+          </label>
+          <label>새 비밀번호 확인
+            <input id="pw-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required>
+          </label>
+          <p id="pw-error" class="error small" role="alert" hidden></p>
+          <p id="pw-success" class="pw-success small" role="status" hidden></p>
+          <div class="btn-row">
+            <button id="pw-submit" class="btn btn-primary" type="submit">비밀번호 변경</button>
+          </div>
+        </form>
+      </section>
     </section>
   </main>
 

@@ -104,7 +104,7 @@ func bearer(tok string) map[string]string { return map[string]string{"Authorizat
 func (e *env) pair(hostname string) protocol.PairRegisterResponse {
 	e.t.Helper()
 	var pc protocol.PairCodeResponse
-	e.mustCode(e.do("POST", "/api/v1/pairing/codes", nil, nil), 200).decode(e.t, &pc)
+	e.mustCode(e.do("POST", "/api/v1/pairing/codes", map[string]any{"auto_approve": false}, nil), 200).decode(e.t, &pc)
 	if len(pc.Code) != 6 || pc.ExpiresAt != e.now.Load()+600 {
 		e.t.Fatalf("pair code=%+v", pc)
 	}
@@ -156,10 +156,10 @@ func TestPasswordAuth(t *testing.T) {
 	}
 	// tampered cookie
 	e2 := newEnv(t, Config{AuthMode: AuthPassword, AdminPassword: "s3cret"}, nil)
-	forged := e2.srv.signSession("admin", time.Unix(e2.now.Load()+3600, 0)) + "00"
+	forged := signSession(cookieKey("s3cret"), "admin", time.Unix(e2.now.Load()+3600, 0)) + "00"
 	e2.mustCode(e2.do("GET", "/api/v1/dashboard", nil, map[string]string{"Cookie": sessionCookieName + "=" + forged}), 401)
 	// expired cookie
-	expired := e2.srv.signSession("admin", time.Unix(e2.now.Load()-1, 0))
+	expired := signSession(cookieKey("s3cret"), "admin", time.Unix(e2.now.Load()-1, 0))
 	e2.mustCode(e2.do("GET", "/api/v1/dashboard", nil, map[string]string{"Cookie": sessionCookieName + "=" + expired}), 401)
 
 	e.mustCode(e.do("POST", "/api/v1/auth/logout", nil, nil), 200)
@@ -487,6 +487,7 @@ func TestAdminEndpointsRequireAuth(t *testing.T) {
 		{"POST", "/api/v1/collectors/x/rotate"}, {"DELETE", "/api/v1/collectors/x"}, {"GET", "/api/v1/dashboard"},
 		{"GET", "/api/v1/collectors"}, {"GET", "/api/v1/collectors/x"}, {"GET", "/api/v1/blocks"}, {"GET", "/api/v1/journal"},
 		{"POST", "/api/v1/blocks/x/resummarize"}, {"GET", "/api/v1/settings"}, {"PUT", "/api/v1/settings"},
+		{"POST", "/api/v1/auth/password"},
 	} {
 		if r := e.do(ep.m, ep.p, nil, nil); r.code != 401 {
 			t.Errorf("%s %s: got %d", ep.m, ep.p, r.code)
@@ -509,4 +510,174 @@ func TestRunGracefulShutdown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return")
 	}
+}
+
+func (e *env) newJar() http.CookieJar {
+	j, _ := cookiejar.New(nil)
+	return j
+}
+
+func authStatus(t *testing.T, e *env) map[string]any {
+	t.Helper()
+	var st map[string]any
+	e.mustCode(e.do("GET", "/api/v1/auth/status", nil, nil), 200).decode(t, &st)
+	return st
+}
+
+func TestChangePassword(t *testing.T) {
+	e := newEnv(t, Config{AuthMode: AuthPassword, AdminPassword: "old-password"}, nil)
+	if st := authStatus(t, e); st["password_source"] != "env" {
+		t.Fatalf("status=%v", st)
+	}
+	// session A (will change the password) and session B (another browser)
+	jarA := e.jar
+	e.mustCode(e.do("POST", "/api/v1/auth/login", map[string]string{"password": "old-password"}, nil), 200)
+	jarB := e.newJar()
+	e.jar = jarB
+	e.mustCode(e.do("POST", "/api/v1/auth/login", map[string]string{"password": "old-password"}, nil), 200)
+	e.mustCode(e.do("GET", "/api/v1/dashboard", nil, nil), 200)
+
+	e.jar = jarA
+	r := e.mustCode(e.do("POST", "/api/v1/auth/password", map[string]string{"current_password": "nope", "new_password": "new-password-1"}, nil), 401)
+	if !strings.Contains(string(r.body), "current password is incorrect") {
+		t.Fatalf("body=%s", r.body)
+	}
+	r = e.mustCode(e.do("POST", "/api/v1/auth/password", map[string]string{"current_password": "old-password", "new_password": "short"}, nil), 400)
+	if !strings.Contains(string(r.body), "new password must be 8-128 characters") {
+		t.Fatalf("body=%s", r.body)
+	}
+	e.mustCode(e.do("POST", "/api/v1/auth/password", map[string]string{"current_password": "old-password", "new_password": strings.Repeat("x", 129)}, nil), 400)
+	if st := authStatus(t, e); st["password_source"] != "env" {
+		t.Fatal("failed attempts must not change the source")
+	}
+
+	r = e.mustCode(e.do("POST", "/api/v1/auth/password", map[string]string{"current_password": "old-password", "new_password": "new-password-1"}, nil), 200)
+	var out struct {
+		OK        bool  `json:"ok"`
+		UpdatedAt int64 `json:"updated_at"`
+	}
+	r.decode(t, &out)
+	if !out.OK || out.UpdatedAt != e.now.Load() {
+		t.Fatalf("out=%+v", out)
+	}
+	if sc := r.hdr.Get("Set-Cookie"); !strings.Contains(sc, sessionCookieName+"=") || !strings.Contains(sc, "HttpOnly") {
+		t.Fatalf("no re-issued cookie: %q", sc)
+	}
+	a, err := e.repo.GetAdminAuth(context.Background())
+	if err != nil || !store.VerifyPassword("new-password-1", a.PasswordHash) || len(a.CookieSecret) != 64 {
+		t.Fatalf("stored=%+v err=%v", a, err)
+	}
+
+	// A stays logged in, B is invalidated
+	e.mustCode(e.do("GET", "/api/v1/dashboard", nil, nil), 200)
+	if st := authStatus(t, e); st["authenticated"] != true || st["password_source"] != "db" {
+		t.Fatalf("status=%v", st)
+	}
+	e.jar = jarB
+	e.mustCode(e.do("GET", "/api/v1/dashboard", nil, nil), 401)
+	// old password rejected, new one accepted
+	e.mustCode(e.do("POST", "/api/v1/auth/login", map[string]string{"password": "old-password"}, nil), 401)
+	e.mustCode(e.do("POST", "/api/v1/auth/login", map[string]string{"password": "new-password-1"}, nil), 200)
+	e.mustCode(e.do("GET", "/api/v1/dashboard", nil, nil), 200)
+
+	// survives restart: a new Server on the same DB with the same env password
+	srv2 := New(Config{AuthMode: AuthPassword, AdminPassword: "old-password"}, e.repo, nil, nil, nil)
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+	login := func(pw string) int {
+		b, _ := json.Marshal(map[string]string{"password": pw})
+		res, err := http.Post(ts2.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	if login("old-password") != 401 || login("new-password-1") != 200 {
+		t.Fatal("DB password must take precedence after restart")
+	}
+
+	// reset (as --reset-password does) falls back to the env password
+	if err := e.repo.DeleteAdminAuth(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if login("new-password-1") != 401 || login("old-password") != 200 {
+		t.Fatal("env password must apply after reset")
+	}
+	e.jar = jarA
+	e.mustCode(e.do("GET", "/api/v1/dashboard", nil, nil), 401) // DB-secret cookie no longer valid
+	if st := authStatus(t, e); st["password_source"] != "env" {
+		t.Fatalf("status=%v", st)
+	}
+}
+
+func TestChangePasswordWithoutEnvAndModes(t *testing.T) {
+	e := newEnv(t, Config{AuthMode: AuthPassword}, nil)
+	if st := authStatus(t, e); st["password_source"] != "none" {
+		t.Fatalf("status=%v", st)
+	}
+	e.mustCode(e.do("POST", "/api/v1/auth/password", map[string]string{"current_password": "", "new_password": "new-password-1"}, nil), 401)
+
+	n := newEnv(t, Config{AuthMode: AuthNone}, nil)
+	r := n.mustCode(n.do("POST", "/api/v1/auth/password", map[string]string{"current_password": "x", "new_password": "new-password-1"}, nil), 400)
+	if !strings.Contains(string(r.body), "password authentication mode is not enabled") {
+		t.Fatalf("body=%s", r.body)
+	}
+	p := newEnv(t, Config{AuthMode: AuthProxyHeader}, nil)
+	p.mustCode(p.do("POST", "/api/v1/auth/password", map[string]string{}, nil), 401)
+	p.mustCode(p.do("POST", "/api/v1/auth/password", map[string]string{}, map[string]string{"Tailscale-User-Login": "u"}), 400)
+}
+
+func TestChangePasswordRateLimited(t *testing.T) {
+	e := newEnv(t, Config{AuthMode: AuthPassword, AdminPassword: "old-password"}, nil)
+	e.mustCode(e.do("POST", "/api/v1/auth/login", map[string]string{"password": "old-password"}, nil), 200)
+	for i := 0; i < 10; i++ {
+		e.mustCode(e.do("POST", "/api/v1/auth/password", map[string]string{"current_password": "bad", "new_password": "new-password-1"}, nil), 401)
+	}
+	e.mustCode(e.do("POST", "/api/v1/auth/password", map[string]string{"current_password": "old-password", "new_password": "new-password-1"}, nil), 429)
+}
+
+func TestPreapprovedCodesAndInstallScripts(t *testing.T) {
+	e := newEnv(t, Config{AuthMode: AuthNone}, nil)
+	var pc protocol.PairCodeResponse
+	e.mustCode(e.do("POST", "/api/v1/pairing/codes", map[string]any{"name": "Desk", "color": "#abcdef"}, nil), 200).decode(t, &pc)
+	if !pc.AutoApprove || pc.Name != "Desk" || pc.Color != "#abcdef" {
+		t.Fatalf("code=%+v", pc)
+	}
+	var reg protocol.PairRegisterResponse
+	e.mustCode(e.do("POST", "/api/v1/pairing/register", protocol.PairRegisterRequest{Code: pc.Code, Hostname: "host"}, nil), 200).decode(t, &reg)
+	c, err := e.repo.GetCollector(context.Background(), reg.CollectorID)
+	if err != nil || !reg.Approved || reg.Status != "online" || c.Name != "Desk" || c.Color != "#abcdef" {
+		t.Fatalf("reg=%+v collector=%+v err=%v", reg, c, err)
+	}
+	e.mustCode(e.do("POST", "/api/v1/pairing/register", protocol.PairRegisterRequest{Code: pc.Code}, nil), 409)
+	for _, path := range []string{"/install.sh", "/install.ps1"} {
+		r := e.mustCode(e.do("GET", path, nil, map[string]string{"X-Forwarded-Proto": "https", "X-Forwarded-Host": "agent.example:8443"}), 200)
+		if !strings.Contains(string(r.body), "https://agent.example:8443") || strings.Contains(string(r.body), "__AGENTLOG_DEFAULT_SERVER__") {
+			t.Fatalf("script=%s", r.body)
+		}
+		e.mustCode(e.do("GET", path, nil, map[string]string{"X-Forwarded-Host": "evil.example;touch"}), 400)
+	}
+}
+
+func TestActivityDaysTimezoneAndBounds(t *testing.T) {
+	e := newEnv(t, Config{AuthMode: AuthNone}, nil)
+	pr := e.pair("box")
+	now := e.now.Load()
+	events := []protocol.UsageEvent{
+		{Agent: "z", ThreadID: "t", SourceEventID: "1", EventTS: now - 3600, Tokens: protocol.TokenUsage{Input: 3, CacheRead: 4}},
+		{Agent: "a", ThreadID: "t", SourceEventID: "2", EventTS: now - 3600, Tokens: protocol.TokenUsage{Output: 2}},
+		{Agent: "old", ThreadID: "t", SourceEventID: "3", EventTS: now - 400*86400},
+	}
+	if _, err := e.repo.UpsertEvents(context.Background(), pr.CollectorID, events); err != nil {
+		t.Fatal(err)
+	}
+	var got protocol.ActivityDaysResponse
+	e.mustCode(e.do("GET", "/api/v1/activity-days?months=1", nil, nil), 200).decode(t, &got)
+	if got.FirstTS != events[2].EventTS || got.LastTS != events[0].EventTS || len(got.Days) != 1 || got.Days[0].Date != "2026-12-10" || got.Days[0].Events != 2 || got.Days[0].NonCacheTokens != 5 || got.Days[0].TotalTokens != 9 || strings.Join(got.Days[0].Agents, ",") != "a,z" {
+		t.Fatalf("activity=%+v", got)
+	}
+	e.mustCode(e.do("GET", "/api/v1/activity-days?months=25", nil, nil), 400)
+	p := newEnv(t, Config{AuthMode: AuthProxyHeader}, nil)
+	p.mustCode(p.do("GET", "/api/v1/activity-days", nil, nil), 401)
 }

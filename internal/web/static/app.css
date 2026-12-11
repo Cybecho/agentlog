@@ -266,6 +266,9 @@ legend { font-weight: 600; padding: 0 4px; }
 
 /* ---------- Settings ---------- */
 .settings-form { max-width: 720px; }
+.pw-form { display: grid; gap: 12px; }
+.pw-success { color: var(--s-online); font-weight: 600; margin: 0; }
+[data-theme="light"] .pw-success { color: #157a3f; }
 
 /* ---------- Modal / drawer ---------- */
 .modal, .drawer { position: fixed; inset: 0; z-index: 50; }
@@ -312,3 +315,11 @@ legend { font-weight: 600; padding: 0 4px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+.history-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem; margin-bottom: 1rem; }
+.history-bar[hidden] { display: none; }
+.history-heatmap { display: flex; flex-wrap: wrap; gap: 3px; }
+.history-day { border: 1px solid var(--border); border-radius: 3px; padding: 3px; cursor: pointer; color: inherit; background: color-mix(in srgb, #22a559 25%, var(--bg)); font-size: .72rem; }
+.history-day.level-2 { background: color-mix(in srgb, #22a559 40%, var(--bg)); }
+.history-day.level-3 { background: color-mix(in srgb, #22a559 55%, var(--bg)); }
+.history-day.level-4 { background: color-mix(in srgb, #22a559 70%, var(--bg)); }

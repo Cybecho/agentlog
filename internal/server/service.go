@@ -70,7 +70,16 @@ func (sv *service) settings(ctx context.Context) (protocol.ServerSettings, *time
 
 // ---------------------------------------------------------------- pairing
 
-func (sv *service) createPairCode(ctx context.Context) (protocol.PairCodeResponse, error) {
+func (sv *service) createPairCode(ctx context.Context, req protocol.PairCodeRequest) (protocol.PairCodeResponse, error) {
+	auto := true
+	if req.AutoApprove != nil {
+		auto = *req.AutoApprove
+	}
+	req.Name = clip(strings.TrimSpace(req.Name), 255)
+	req.Color = strings.TrimSpace(req.Color)
+	if req.Color != "" && !colorRe.MatchString(req.Color) {
+		return protocol.PairCodeResponse{}, errBadRequest("invalid color")
+	}
 	exp := sv.now().Add(pairCodeTTL).Unix()
 	for range 8 {
 		n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
@@ -78,14 +87,14 @@ func (sv *service) createPairCode(ctx context.Context) (protocol.PairCodeRespons
 			return protocol.PairCodeResponse{}, err
 		}
 		code := fmt.Sprintf("%06d", n.Int64())
-		err = sv.repo.CreatePairingCode(ctx, code, exp)
+		err = sv.repo.CreatePairingCode(ctx, code, exp, store.PairingOptions{Name: req.Name, Color: req.Color, AutoApprove: auto})
 		if errors.Is(err, store.ErrDuplicateKey) {
 			continue
 		}
 		if err != nil {
 			return protocol.PairCodeResponse{}, err
 		}
-		return protocol.PairCodeResponse{Code: code, ExpiresAt: exp}, nil
+		return protocol.PairCodeResponse{Code: code, ExpiresAt: exp, Name: req.Name, Color: req.Color, AutoApprove: auto}, nil
 	}
 	return protocol.PairCodeResponse{}, errors.New("could not allocate a unique pairing code")
 }
@@ -115,6 +124,10 @@ func (sv *service) registerCollector(ctx context.Context, req protocol.PairRegis
 		CreatedAt:        now,
 	}
 	if err := sv.repo.RegisterCollectorWithCode(ctx, code, now, c); err != nil {
+		return protocol.PairRegisterResponse{}, err
+	}
+	c, err = sv.repo.GetCollector(ctx, c.ID)
+	if err != nil {
 		return protocol.PairRegisterResponse{}, err
 	}
 	status := protocol.CollectorStatusPending

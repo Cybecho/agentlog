@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -448,5 +449,33 @@ func TestNewScannerRealAdaptersEmptyHome(t *testing.T) {
 	reqs, _ := fs.snapshot()
 	if len(reqs) != 1 || reqs[0].Heartbeat == nil || len(reqs[0].Heartbeat.Runtimes) != 6 {
 		t.Fatalf("heartbeat: %+v", reqs)
+	}
+}
+
+func TestForcedScanOptions(t *testing.T) {
+	fa := &fakeAdapter{name: "claude"}
+	sc, st := newTestScanner(t, "", fa)
+	ctx := context.Background()
+	if err := st.SetCheckpoint(ctx, "since:claude", sinceCheckpoint{SinceTS: 1234}); err != nil {
+		t.Fatal(err)
+	}
+	for _, opt := range []ScanOptions{{}, {Full: true}, {SinceTS: 5678}} {
+		if _, err := sc.Collect(ctx, true, opt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(fa.sinces) != 3 || fa.sinces[0] != 1234 || fa.sinces[1] != 0 || fa.sinces[2] != 5678 {
+		t.Fatalf("since values: %v", fa.sinces)
+	}
+}
+
+func TestScanProgress(t *testing.T) {
+	fs := newFakeServer(t)
+	fa := &fakeAdapter{name: "claude", res: adapters.ScanResult{Events: []protocol.UsageEvent{ev("claude", "t1", "e1", 1)}}}
+	sc, _ := newTestScanner(t, fs.srv.URL, fa)
+	var progress bytes.Buffer
+	rep, err := sc.ScanOnce(context.Background(), false, ScanOptions{Progress: &progress})
+	if err != nil || rep.SendError != "" || !strings.Contains(progress.String(), "batch 1/1 (events sent: 1/1)") {
+		t.Fatalf("report=%+v progress=%q err=%v", rep, progress.String(), err)
 	}
 }

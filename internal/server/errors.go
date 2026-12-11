@@ -29,14 +29,15 @@ func newErr(status int, code, msg string) *APIError {
 func errBadRequest(msg string) *APIError { return newErr(http.StatusBadRequest, "bad_request", msg) }
 
 var (
-	errUnauthorized  = newErr(http.StatusUnauthorized, "unauthorized", "authentication required")
-	errNotFound      = newErr(http.StatusNotFound, "not_found", "resource not found")
-	errRateLimited   = newErr(http.StatusTooManyRequests, "rate_limited", "too many requests, retry later")
-	errInvalidLogin  = newErr(http.StatusUnauthorized, "invalid_credentials", "invalid password")
-	errLLMDisabled   = newErr(http.StatusConflict, "llm_disabled", "LLM summarizer is disabled or not configured")
-	errNotApproved   = newErr(http.StatusForbidden, "collector_not_approved", "collector is pending approval")
-	errInvalidToken  = newErr(http.StatusUnauthorized, "invalid_token", "invalid or revoked collector token")
-	errPayloadTooBig = newErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body too large")
+	errUnauthorized         = newErr(http.StatusUnauthorized, "unauthorized", "authentication required")
+	errNotFound             = newErr(http.StatusNotFound, "not_found", "resource not found")
+	errRateLimited          = newErr(http.StatusTooManyRequests, "rate_limited", "too many requests, retry later")
+	errWrongCurrentPassword = newErr(http.StatusUnauthorized, "invalid_credentials", "current password is incorrect")
+	errInvalidLogin         = newErr(http.StatusUnauthorized, "invalid_credentials", "invalid password")
+	errLLMDisabled          = newErr(http.StatusConflict, "llm_disabled", "LLM summarizer is disabled or not configured")
+	errNotApproved          = newErr(http.StatusForbidden, "collector_not_approved", "collector is pending approval")
+	errInvalidToken         = newErr(http.StatusUnauthorized, "invalid_token", "invalid or revoked collector token")
+	errPayloadTooBig        = newErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body too large")
 )
 
 // toAPIError maps domain errors to API errors.

@@ -338,6 +338,7 @@ func (s *Summarizer) RunOnce(ctx context.Context, from, to time.Time) (int, erro
 	if gap <= 0 {
 		gap = blocks.DefaultIdleGapMinutes * 60
 	}
+	cutoff := s.now().Add(-7 * 24 * time.Hour).Unix()
 	n := 0
 	for _, b := range resp.Blocks {
 		if ctx.Err() != nil {
@@ -346,7 +347,7 @@ func (s *Summarizer) RunOnce(ctx context.Context, from, to time.Time) (int, erro
 		if n >= maxBlocksPerRun {
 			break
 		}
-		if b.LLMStatus != protocol.LLMStatusNone || to.Unix()-b.EndTS < gap {
+		if b.LLMStatus != protocol.LLMStatusNone || b.EndTS < cutoff || b.EndTS > s.now().Unix() || to.Unix()-b.EndTS < gap {
 			continue
 		}
 		n++

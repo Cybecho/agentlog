@@ -27,20 +27,20 @@ type Config struct {
 
 // Server is the AgentLog HTTP API server.
 type Server struct {
-	cfg       Config
-	repo      store.Repository
-	engine    *blocks.Engine
-	sum       *summarizer.Summarizer
-	web       http.Handler
-	svc       *service
-	mux       *http.ServeMux
-	handler   http.Handler
-	log       *slog.Logger
-	now       func() time.Time
-	cookieKey []byte
+	cfg     Config
+	repo    store.Repository
+	engine  *blocks.Engine
+	sum     *summarizer.Summarizer
+	web     http.Handler
+	svc     *service
+	mux     *http.ServeMux
+	handler http.Handler
+	log     *slog.Logger
+	now     func() time.Time
 
-	loginLimiter *rateLimiter
-	pairLimiter  *rateLimiter
+	loginLimiter    *rateLimiter
+	passwordLimiter *rateLimiter
+	pairLimiter     *rateLimiter
 }
 
 // New wires the server. engine may be nil (a default engine is created);
@@ -62,17 +62,17 @@ func New(cfg Config, repo store.Repository, engine *blocks.Engine, sum *summariz
 		engine = blocks.NewEngine(repo)
 	}
 	s := &Server{
-		cfg:       cfg,
-		repo:      repo,
-		engine:    engine,
-		sum:       sum,
-		web:       webHandler,
-		log:       slog.Default(),
-		now:       time.Now,
-		cookieKey: cookieKey(cfg.AdminPassword),
+		cfg:    cfg,
+		repo:   repo,
+		engine: engine,
+		sum:    sum,
+		web:    webHandler,
+		log:    slog.Default(),
+		now:    time.Now,
 	}
 	clock := func() time.Time { return s.now() }
 	s.loginLimiter = newRateLimiter(10, time.Minute, clock)
+	s.passwordLimiter = newRateLimiter(10, time.Minute, clock)
 	s.pairLimiter = newRateLimiter(20, time.Minute, clock)
 	s.svc = &service{repo: repo, engine: engine, sum: sum, now: clock, autoApprove: cfg.AutoApprovePairing}
 	s.routes()
@@ -82,10 +82,13 @@ func New(cfg Config, repo store.Repository, engine *blocks.Engine, sum *summariz
 func (s *Server) routes() {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", s.handleHealth)
+	m.HandleFunc("GET /install.sh", s.handleInstall)
+	m.HandleFunc("GET /install.ps1", s.handleInstall)
 
 	m.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
 	m.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	m.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	m.HandleFunc("POST /api/v1/auth/password", s.requireAdmin(s.handleChangePassword))
 
 	m.HandleFunc("POST /api/v1/pairing/codes", s.requireAdmin(s.handlePairCode))
 	m.HandleFunc("POST /api/v1/pairing/register", s.handlePairRegister)
@@ -99,6 +102,7 @@ func (s *Server) routes() {
 
 	m.HandleFunc("POST /api/v1/ingest", s.handleIngest)
 
+	m.HandleFunc("GET /api/v1/activity-days", s.requireAdmin(s.handleActivityDays))
 	m.HandleFunc("GET /api/v1/dashboard", s.requireAdmin(s.handleDashboard))
 	m.HandleFunc("GET /api/v1/blocks", s.requireAdmin(s.handleBlocks))
 	m.HandleFunc("GET /api/v1/journal", s.requireAdmin(s.handleJournal))

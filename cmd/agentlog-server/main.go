@@ -181,6 +181,29 @@ func runBackup(ctx context.Context, cfg appConfig, dst string, stdout io.Writer)
 	return nil
 }
 
+// runResetPassword deletes the Web-UI-managed admin credentials so the
+// AGENTLOG_ADMIN_PASSWORD environment variable applies again.
+func runResetPassword(ctx context.Context, cfg appConfig, stdout io.Writer) error {
+	repo, err := openStore(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer repo.Close()
+	err = repo.DeleteAdminAuth(ctx)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		fmt.Fprintln(stdout, "no Web UI admin password is stored; AGENTLOG_ADMIN_PASSWORD is already in effect")
+	case err != nil:
+		return err
+	default:
+		fmt.Fprintln(stdout, "Web UI admin password removed; AGENTLOG_ADMIN_PASSWORD is in effect again (existing sessions were signed out)")
+	}
+	if cfg.AdminPassword == "" {
+		fmt.Fprintln(stdout, "warning: AGENTLOG_ADMIN_PASSWORD is empty, so admin login stays disabled until it is set")
+	}
+	return nil
+}
+
 // serve wires store -> engine -> summarizer -> web -> server and runs until
 // ctx is cancelled.
 func serve(ctx context.Context, cfg appConfig, log *slog.Logger) error {
@@ -231,6 +254,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	healthcheck := fs.Bool("healthcheck", false, "probe http://127.0.0.1:<port>/healthz and exit 0 if healthy (container HEALTHCHECK)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	backup := fs.String("backup", "", "write an online SQLite backup to `path` and exit")
+	resetPassword := fs.Bool("reset-password", false, "delete the Web UI admin password so AGENTLOG_ADMIN_PASSWORD applies again, then exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -257,6 +281,13 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	if *backup != "" {
 		if err := runBackup(ctx, cfg, *backup, stdout); err != nil {
 			fmt.Fprintln(stderr, "backup:", err)
+			return 1
+		}
+		return 0
+	}
+	if *resetPassword {
+		if err := runResetPassword(ctx, cfg, stdout); err != nil {
+			fmt.Fprintln(stderr, "reset-password:", err)
 			return 1
 		}
 		return 0

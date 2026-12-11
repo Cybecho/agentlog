@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"sort"
@@ -80,8 +81,19 @@ type Collected struct {
 	Errors      []string
 }
 
+// ScanOptions controls forced history collection and upload progress.
+type ScanOptions struct {
+	Full     bool
+	SinceTS  int64
+	Progress io.Writer
+}
+
 // Collect runs every adapter. With useCheckpoints it scans incrementally from the stored checkpoints.
-func (s *Scanner) Collect(ctx context.Context, useCheckpoints bool) (*Collected, error) {
+func (s *Scanner) Collect(ctx context.Context, useCheckpoints bool, options ...ScanOptions) (*Collected, error) {
+	var opt ScanOptions
+	if len(options) > 0 {
+		opt = options[0]
+	}
 	start := s.now().Unix()
 	out := &Collected{ScanStart: start, Health: map[string]protocol.RuntimeHealth{}, Checkpoints: map[string]any{}}
 	for _, a := range s.Adapters {
@@ -90,13 +102,24 @@ func (s *Scanner) Collect(ctx context.Context, useCheckpoints bool) (*Collected,
 		}
 		key := "since:" + a.Name()
 		var since int64
-		if useCheckpoints && s.Store != nil {
+		if useCheckpoints && s.Store != nil && !opt.Full && opt.SinceTS <= 0 {
 			var cp sinceCheckpoint
 			if ok, err := s.Store.GetCheckpoint(ctx, key, &cp); err == nil && ok {
 				since = cp.SinceTS
 			}
 		}
-		res, err := a.Scan(ctx, since)
+		if opt.SinceTS > 0 && !opt.Full {
+			since = opt.SinceTS
+		}
+		var res adapters.ScanResult
+		var err error
+		if h, ok := a.(interface {
+			ScanBackfill(context.Context, int64) (adapters.ScanResult, error)
+		}); ok && (opt.Full || opt.SinceTS > 0) {
+			res, err = h.ScanBackfill(ctx, since)
+		} else {
+			res, err = a.Scan(ctx, since)
+		}
 		h := res.Health
 		if err != nil {
 			h.LastError = adapters.TruncateRunes(adapters.Redact(err.Error()), 300)
@@ -248,7 +271,11 @@ type Report struct {
 }
 
 // ScanOnce collects, enqueues (atomically with checkpoints/snapshots) and flushes.
-func (s *Scanner) ScanOnce(ctx context.Context, dryRun bool) (Report, error) {
+func (s *Scanner) ScanOnce(ctx context.Context, dryRun bool, options ...ScanOptions) (Report, error) {
+	var opt ScanOptions
+	if len(options) > 0 {
+		opt = options[0]
+	}
 	rep := Report{DryRun: dryRun}
 	if s.Cfg.Paused && !dryRun {
 		rep.Paused = true
@@ -261,7 +288,7 @@ func (s *Scanner) ScanOnce(ctx context.Context, dryRun bool) (Report, error) {
 		}
 		return rep, nil
 	}
-	c, err := s.Collect(ctx, !dryRun)
+	c, err := s.Collect(ctx, !dryRun, opt)
 	if err != nil {
 		return rep, err
 	}
@@ -295,7 +322,7 @@ func (s *Scanner) ScanOnce(ctx context.Context, dryRun bool) (Report, error) {
 	s.lastError = st.LastError
 	s.mu.Unlock()
 	rep.Enqueued = len(payloads)
-	sent, ferr := s.Flush(ctx)
+	sent, ferr := s.flush(ctx, opt.Progress)
 	rep.Sent = sent
 	if ferr != nil {
 		rep.SendError = ferr.Error()
@@ -356,7 +383,9 @@ func firstNonEmptyStr(vs ...string) string {
 // Flush sends pending outbox rows in order (heartbeat attached to the first
 // request, or sent alone when the outbox is empty). Rows are deleted only
 // after an ACK; on failure the row stays and delivery stops until next time.
-func (s *Scanner) Flush(ctx context.Context) (int, error) {
+func (s *Scanner) Flush(ctx context.Context) (int, error) { return s.flush(ctx, nil) }
+
+func (s *Scanner) flush(ctx context.Context, progress io.Writer) (int, error) {
 	if s.Client == nil || !s.Cfg.Paired() {
 		return 0, errors.New("not paired")
 	}
@@ -365,7 +394,11 @@ func (s *Scanner) Flush(ctx context.Context) (int, error) {
 	var rows []OutboxRow
 	if s.Store != nil {
 		var err error
-		rows, err = s.Store.Pending(ctx, 1000)
+		limit, countErr := s.Store.PendingCount(ctx)
+		if countErr != nil {
+			return 0, countErr
+		}
+		rows, err = s.Store.Pending(ctx, limit)
 		if err != nil {
 			return 0, err
 		}
@@ -388,6 +421,14 @@ func (s *Scanner) Flush(ctx context.Context) (int, error) {
 		recordErr(err)
 		return 0, err
 	}
+	totalEvents := 0
+	for _, row := range rows {
+		var req protocol.IngestRequest
+		if json.Unmarshal(row.Payload, &req) == nil {
+			totalEvents += len(req.Events)
+		}
+	}
+	eventsSent := 0
 	for i, row := range rows {
 		if ctx.Err() != nil {
 			return sent, ctx.Err()
@@ -411,13 +452,21 @@ func (s *Scanner) Flush(ctx context.Context) (int, error) {
 			return sent, err
 		}
 		sent++
+		eventsSent += len(req.Events)
+		if progress != nil {
+			fmt.Fprintf(progress, "uploading batch %d/%d (events sent: %d/%d)\n", i+1, len(rows), eventsSent, totalEvents)
+		}
 	}
 	recordErr(nil)
 	return sent, nil
 }
 
 // Run loops: heartbeat every HeartbeatInterval, scan every ScanInterval, until ctx is done.
-func (s *Scanner) Run(ctx context.Context, onReport func(Report, error)) error {
+func (s *Scanner) Run(ctx context.Context, onReport func(Report, error), options ...ScanOptions) error {
+	var opt ScanOptions
+	if len(options) > 0 {
+		opt = options[0]
+	}
 	scanEvery := time.Duration(s.Cfg.ScanInterval()) * time.Second
 	hbEvery := time.Duration(s.Cfg.HeartbeatInterval()) * time.Second
 	scanT := time.NewTicker(scanEvery)
@@ -425,7 +474,9 @@ func (s *Scanner) Run(ctx context.Context, onReport func(Report, error)) error {
 	hbT := time.NewTicker(hbEvery)
 	defer hbT.Stop()
 	doScan := func() {
-		rep, err := s.ScanOnce(ctx, false)
+		rep, err := s.ScanOnce(ctx, false, opt)
+		opt.Full = false
+		opt.SinceTS = 0
 		if onReport != nil {
 			onReport(rep, err)
 		}

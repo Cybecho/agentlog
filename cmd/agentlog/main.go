@@ -41,7 +41,7 @@ func usage(w io.Writer) {
 
 Usage:
   agentlog pair <server-url> <code> [--allow-insecure] [--config <path>]
-  agentlog scan [--once] [--dry-run] [--allow-insecure] [--config <path>]
+  agentlog scan [--once] [--full] [--since YYYY-MM-DD] [--dry-run] [--allow-insecure] [--config <path>]
   agentlog doctor [--config <path>]
   agentlog preview [--agent <name>] [--limit N] [--config <path>]
   agentlog status [--config <path>]
@@ -170,10 +170,30 @@ func cmdPair(ctx context.Context, args []string, stdout io.Writer) error {
 func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs, cfgPath := newFlags("scan")
 	once := fs.Bool("once", false, "scan and send once, then exit")
+	full := fs.Bool("full", false, "rescan all history")
+	since := fs.String("since", "", "rescan since local date YYYY-MM-DD")
 	dry := fs.Bool("dry-run", false, "parse and report without touching the outbox or network")
 	insecure := fs.Bool("allow-insecure", false, "allow plain http to non-private hosts")
-	if _, err := parseInterspersed(fs, args); err != nil {
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
 		return usageError{err.Error()}
+	}
+	if len(pos) != 0 {
+		return usageError{"scan does not accept positional arguments"}
+	}
+	if *full && *since != "" {
+		return usageError{"--full and --since cannot be used together"}
+	}
+	opt := edge.ScanOptions{Full: *full, Progress: stdout}
+	if *since != "" {
+		date, err := time.ParseInLocation("2006-01-02", *since, time.Local)
+		if err != nil || date.Format("2006-01-02") != *since {
+			return usageError{"invalid --since date; expected YYYY-MM-DD"}
+		}
+		opt.SinceTS = date.Unix()
+		if opt.SinceTS <= 0 {
+			return usageError{"--since date must be after 1970-01-01 UTC"}
+		}
 	}
 	cfg, err := edge.LoadConfig(*cfgPath)
 	if err != nil {
@@ -184,7 +204,7 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 	if *dry {
 		sc := edge.NewScanner(cfg, nil, nil, version, homeOverride)
-		rep, err := sc.ScanOnce(ctx, true)
+		rep, err := sc.ScanOnce(ctx, true, opt)
 		if err != nil {
 			return err
 		}
@@ -201,7 +221,7 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		fmt.Fprintln(stderr, "warning: not paired; data stays in the local outbox (run: agentlog pair <server-url> <code>)")
 	}
 	if *once {
-		rep, err := sc.ScanOnce(ctx, false)
+		rep, err := sc.ScanOnce(ctx, false, opt)
 		if err != nil {
 			return err
 		}
@@ -216,7 +236,7 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		}
 		fmt.Fprintf(stdout, "%s sessions=%d events=%d enqueued=%d sent=%d pending=%d%s\n",
 			time.Now().Format(time.RFC3339), rep.Sessions, rep.Events, rep.Enqueued, rep.Sent, rep.Pending, sendErrSuffix(rep))
-	})
+	}, opt)
 }
 
 func sendErrSuffix(rep edge.Report) string {

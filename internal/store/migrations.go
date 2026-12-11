@@ -85,4 +85,10 @@ CREATE TABLE settings (
 	updated_at INTEGER NOT NULL
 );
 `,
+	// v2: pairing code defaults also apply to codes created before upgrade.
+	`
+ALTER TABLE pairing_codes ADD COLUMN name TEXT NOT NULL DEFAULT '';
+ALTER TABLE pairing_codes ADD COLUMN color TEXT NOT NULL DEFAULT '';
+ALTER TABLE pairing_codes ADD COLUMN auto_approve INTEGER NOT NULL DEFAULT 1;
+`,
 }

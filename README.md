@@ -12,6 +12,28 @@ via any OpenAI-compatible endpoint. Runs anywhere OCI containers run: Docker, Po
 
 ---
 
+## 빠른 시작: 1줄로 엣지 머신 연결하기
+
+서버를 실행한 뒤 Web UI의 **페어링·기기**에서 기기 이름과 색상을 선택하고 사전 승인 코드를 발급하세요. 엣지 기기 터미널에서 화면의 명령을 복사해 실행합니다.
+
+```sh
+curl -fsSL https://agentlog.example.com/install.sh | sh -s -- <CODE>
+```
+
+서버에서 스크립트를 제공하지 않는 경우 GitHub 원본을 사용할 수 있습니다.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Cybecho/agentlog/main/scripts/install.sh | sh -s -- --server https://agentlog.example.com --code <CODE>
+```
+
+Windows PowerShell에서는 다음을 실행합니다.
+
+```powershell
+$env:AGENTLOG_CODE="<CODE>"; irm https://agentlog.example.com/install.ps1 | iex
+```
+
+설치 프로그램은 체크섬을 확인하고 페어링, 진단, 전체 백필 및 5분 주기 수집을 설정합니다. GitHub 원본 PowerShell 스크립트에는 `$env:AGENTLOG_SERVER`도 지정하세요. 사전 승인을 해제했다면 Web UI에서 기기를 승인한 후 백필을 다시 실행하세요. `--no-backfill`, `--no-timer` 등으로 단계를 생략할 수 있습니다 (PowerShell: `-NoBackfill`, `-NoTimer`). 공개 HTTP 서버가 필요한 경우에만 `--allow-insecure`를 사용하세요.
+
 ## 아키텍처
 
 ```
@@ -41,7 +63,7 @@ via any OpenAI-compatible endpoint. Runs anywhere OCI containers run: Docker, Po
 
 원문 대화는 보내지 않습니다. 첫 요청 · 마지막 응답 꼬리 같은 짧은 근거만 정제(secret 마스킹)되어 전송됩니다.
 
-## 빠른 시작
+## 서버 설치
 
 ### Podman / Docker
 
@@ -101,6 +123,15 @@ make test-race
 | `agentlog status` | 연결 상태 · 마지막 ACK · outbox 대기 건수 |
 | `agentlog doctor` | 런타임 경로 감지 · 파싱 시험 |
 
+### 과거 이력 백필
+
+```sh
+agentlog scan --once --full              # 전체 이력 재스캔
+agentlog scan --once --since 2026-08-13  # 지정한 날짜부터 재스캔
+```
+
+Hermes의 누적 사용량은 활동 날짜별로 자동 배분됩니다. 기존 데이터는 중복 전송을 방지하며 갱신합니다.
+
 토큰이 유출되면 Web UI에서 **토큰 재발급(rotate)** 또는 **폐기(revoke)** 하세요.
 
 ## 설정
@@ -117,6 +148,8 @@ make test-race
 타임존(기본 `Asia/Seoul`), idle gap, 지연/오프라인/outbox 임계값, LLM 요약(Base URL · API Key · Model ·
 스케줄 hourly/daily/manual · 스니펫 포함 여부 · 커스텀 프롬프트)은 Web UI **설정** 탭에서 바꿉니다.
 API Key는 저장 후 다시 표시되지 않으며, 비워 두고 저장하면 기존 키가 유지됩니다.
+
+Web UI **설정 → 보안 · 관리자 비밀번호 변경**에서 현재 비밀번호를 입력해 변경할 수 있습니다. 분실했다면 서버를 중지하고 같은 데이터 디렉터리와 환경 설정으로 `agentlog-server --reset-password`를 실행하세요. 저장된 비밀번호가 삭제되고 `AGENTLOG_ADMIN_PASSWORD`가 다시 적용됩니다. 컨테이너라면 동일한 데이터 볼륨과 환경 변수를 연결해 해당 명령을 실행한 뒤 서버를 재시작하세요.
 
 ## 보안 · 인프라 중립
 

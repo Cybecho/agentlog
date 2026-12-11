@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"sync"
@@ -26,7 +27,7 @@ func registerTest(t *testing.T, s *SQLiteStore, id, token string) {
 	t.Helper()
 	ctx := context.Background()
 	code := "C" + id
-	if err := s.CreatePairingCode(ctx, code, 2000); err != nil {
+	if err := s.CreatePairingCode(ctx, code, 2000, PairingOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RegisterCollectorWithCode(ctx, code, 1000, Collector{ID: id, Hostname: "host-" + id, TokenHash: HashToken(token)}); err != nil {
@@ -290,5 +291,32 @@ func TestBackupTo(t *testing.T) {
 	defer b.Close()
 	if _, err := b.GetCollector(ctx, "c1"); err != nil {
 		t.Fatalf("backup missing collector: %v", err)
+	}
+}
+
+func TestMigrationFromV1PreservesPairingCodes(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.ExecContext(ctx, `CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`+migrations[0]+`INSERT INTO schema_migrations VALUES(1,0); INSERT INTO pairing_codes(code,expires_at) VALUES('123456',2000)`); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSQLite(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.RegisterCollectorWithCode(ctx, "123456", 1000, Collector{ID: "legacy", TokenHash: "token"}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.GetCollector(ctx, "legacy")
+	if err != nil || !c.Approved {
+		t.Fatalf("collector=%+v err=%v", c, err)
 	}
 }

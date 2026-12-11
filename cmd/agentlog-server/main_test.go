@@ -249,3 +249,65 @@ func TestServeEndToEndAndGracefulShutdown(t *testing.T) {
 		t.Fatal("server did not shut down")
 	}
 }
+
+func TestResetPasswordFlag(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	env := envMap(map[string]string{"AGENTLOG_DATA_DIR": dataDir, "AGENTLOG_ADMIN_PASSWORD": "env-password"})
+
+	// nothing stored yet: still succeeds
+	var out bytes.Buffer
+	if code := run(ctx, []string{"--reset-password"}, env, &out, io.Discard); code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	if !strings.Contains(out.String(), "already in effect") {
+		t.Fatalf("out=%q", out.String())
+	}
+
+	// simulate a password changed in the Web UI
+	repo, err := store.OpenSQLite(ctx, filepath.Join(dataDir, "agentlog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := store.HashPassword("ui-password-1")
+	if err := repo.SaveAdminAuth(ctx, store.AdminAuth{PasswordHash: h, CookieSecret: "ab"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := loadConfig(env)
+	srv := server.New(cfg.serverConfig(), repo, nil, nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	login := func(pw string) int {
+		res, err := http.Post(ts.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"password":"`+pw+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	if login("env-password") != 401 || login("ui-password-1") != 200 {
+		t.Fatal("DB password must be in effect before reset")
+	}
+
+	out.Reset()
+	if code := run(ctx, []string{"--reset-password"}, env, &out, io.Discard); code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	if !strings.Contains(out.String(), "in effect again") {
+		t.Fatalf("out=%q", out.String())
+	}
+	if _, err := repo.GetAdminAuth(ctx); err == nil {
+		t.Fatal("admin_auth must be deleted")
+	}
+	if login("ui-password-1") != 401 || login("env-password") != 200 {
+		t.Fatal("env password must be restored after reset")
+	}
+	_ = repo.Close()
+
+	// empty env password: succeeds but warns
+	out.Reset()
+	env2 := envMap(map[string]string{"AGENTLOG_DATA_DIR": dataDir})
+	if code := run(ctx, []string{"--reset-password"}, env2, &out, io.Discard); code != 0 || !strings.Contains(out.String(), "warning") {
+		t.Fatalf("code=%d out=%q", code, out.String())
+	}
+}

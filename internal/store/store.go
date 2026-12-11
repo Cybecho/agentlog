@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"time"
 
 	"github.com/Cybecho/agentlog/pkg/protocol"
 )
@@ -85,6 +86,20 @@ type TokenTotal struct {
 	EventCount  int
 }
 
+// AdminAuth holds Web-UI-managed admin credentials. When present it takes
+// precedence over the AGENTLOG_ADMIN_PASSWORD environment variable.
+type AdminAuth struct {
+	PasswordHash string `json:"password_hash"` // see HashPassword
+	CookieSecret string `json:"cookie_secret"` // hex, signs session cookies
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type PairingOptions struct {
+	Name        string
+	Color       string
+	AutoApprove bool
+}
+
 // Repository is the data-access contract of the AgentLog server.
 type Repository interface {
 	Ping(ctx context.Context) error
@@ -100,7 +115,7 @@ type Repository interface {
 	DeleteCollector(ctx context.Context, id string) error
 
 	// Pairing
-	CreatePairingCode(ctx context.Context, code string, expiresAt int64) error
+	CreatePairingCode(ctx context.Context, code string, expiresAt int64, options ...PairingOptions) error
 	// RegisterCollectorWithCode atomically consumes a pairing code (one-time,
 	// not expired at now) and inserts the collector.
 	RegisterCollectorWithCode(ctx context.Context, code string, now int64, c Collector) error
@@ -116,6 +131,7 @@ type Repository interface {
 	ListSessions(ctx context.Context, f SessionFilter) ([]protocol.SessionMeta, error)
 	ListEvents(ctx context.Context, f EventFilter) ([]protocol.UsageEvent, error)
 	TokenTotals(ctx context.Context, f EventFilter) ([]TokenTotal, error)
+	ActivityDays(ctx context.Context, from, to int64, loc *time.Location) (int64, int64, []protocol.ActivityDay, error)
 
 	// Block summaries
 	GetBlockSummaries(ctx context.Context, blockIDs []string) (map[string]BlockSummary, error)
@@ -124,6 +140,13 @@ type Repository interface {
 	// Settings
 	GetSettings(ctx context.Context) (protocol.ServerSettings, error)
 	SaveSettings(ctx context.Context, s protocol.ServerSettings) error
+
+	// Admin credentials (settings key "admin_auth"). GetAdminAuth returns
+	// ErrNotFound when no record exists.
+	GetAdminAuth(ctx context.Context) (AdminAuth, error)
+	SaveAdminAuth(ctx context.Context, a AdminAuth) error
+	// DeleteAdminAuth removes the record; it returns ErrNotFound if none existed.
+	DeleteAdminAuth(ctx context.Context) error
 
 	// Maintenance
 	BackupTo(ctx context.Context, dstPath string) error

@@ -193,3 +193,28 @@ func TestSchedulerRunsAndCancels(t *testing.T) {
 }
 
 func containsStr(s, sub string) bool { return strings.Contains(s, sub) }
+
+func TestRunOnceExcludesOldButManualAllowsIt(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"summary\":\"ok\"}"}}]}`))
+	}))
+	defer srv.Close()
+	repo, eng := setup(t)
+	enable(t, repo, srv.URL, "")
+	now := time.Now()
+	ctx := context.Background()
+	_, err := repo.UpsertEvents(ctx, "c1", []protocol.UsageEvent{{Agent: "codex", ThreadID: "old", SourceEventID: "1", EventTS: now.Add(-8 * 24 * time.Hour).Unix()}, {Agent: "codex", ThreadID: "new", SourceEventID: "2", EventTS: now.Add(-time.Hour).Unix()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(repo, eng, WithClock(func() time.Time { return now }))
+	n, err := s.RunOnce(ctx, now.Add(-9*24*time.Hour), now)
+	if err != nil || n != 1 || calls.Load() != 1 {
+		t.Fatalf("n=%d calls=%d err=%v", n, calls.Load(), err)
+	}
+	if _, err = s.SummarizeBlock(ctx, protocol.WorkBlock{BlockID: "old-manual", EndTS: now.Add(-8 * 24 * time.Hour).Unix()}); err != nil || calls.Load() != 2 {
+		t.Fatalf("manual calls=%d err=%v", calls.Load(), err)
+	}
+}
