@@ -91,4 +91,15 @@ ALTER TABLE pairing_codes ADD COLUMN name TEXT NOT NULL DEFAULT '';
 ALTER TABLE pairing_codes ADD COLUMN color TEXT NOT NULL DEFAULT '';
 ALTER TABLE pairing_codes ADD COLUMN auto_approve INTEGER NOT NULL DEFAULT 1;
 `,
+	// v3: track each collector's last seen remote IP address.
+	`
+ALTER TABLE collectors ADD COLUMN last_ip TEXT NOT NULL DEFAULT '';
+`,
+	// v4: read-path indexes. idx_usage_events_ts_agg is a covering index for
+	// the bucketed ActivityDays aggregation (no table lookups needed).
+	`
+CREATE INDEX IF NOT EXISTS idx_sessions_activity ON sessions(last_activity_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_collector_activity ON sessions(collector_id, last_activity_at);
+CREATE INDEX IF NOT EXISTS idx_usage_events_ts_agg ON usage_events(event_ts, collector_id, agent, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens);
+`,
 }

@@ -304,3 +304,25 @@ func clientIP(r *http.Request) string {
 	}
 	return host
 }
+
+// collectorRemoteIP returns the collector's remote IP address for display and
+// infrastructure grouping, preferring valid X-Forwarded-For / X-Real-IP headers
+// when deployed behind a reverse proxy.
+func collectorRemoteIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first := strings.TrimSpace(strings.Split(xff, ",")[0])
+		if ip := net.ParseIP(first); ip != nil {
+			return ip.String()
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if ip := net.ParseIP(xri); ip != nil {
+			return ip.String()
+		}
+	}
+	ip := strings.TrimSpace(clientIP(r))
+	if parsed := net.ParseIP(ip); parsed != nil {
+		return parsed.String()
+	}
+	return clip(ip, 64)
+}

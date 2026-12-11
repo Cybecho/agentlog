@@ -168,9 +168,76 @@ func TestPairingAndHistoryNavigationAssets(t *testing.T) {
 		}
 	}
 	js := do(t, h, http.MethodGet, "/app.js").Body.String()
-	for _, want := range []string{`'/activity-days?months=6'`, `auto_approve:`, `'/install.sh | sh -s -- '`, `'/install.ps1 | iex'`, `state.calendar.changeView('timeGridWeek', date)`, `$('#j-date').value = date`} {
+	for _, want := range []string{`'/activity-days?months=6'`, `auto_approve:`, `'/install.sh | sh -s -- '`, `'/install.ps1 | iex'`, `$('#j-date').value = date`} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing %q", want)
 		}
+	}
+}
+
+func TestStitchViewsAndBindings(t *testing.T) {
+	h := NewHandler()
+	index := do(t, h, http.MethodGet, "/").Body.String()
+	for _, want := range []string{`data-view="month"`, `data-view="week"`, `data-view="day"`, `BI 매트릭스`, `실시간 서버 LOG`, `id="metric-infra"`, `id="log-auto"`, `id="pair-form"`, `id="password-form"`, `id="login-modal"`} {
+		if !strings.Contains(index, want) {
+			t.Errorf("index missing %q", want)
+		}
+	}
+	js := do(t, h, http.MethodGet, "/app.js").Body.String()
+	for _, want := range []string{`'/metrics'`, `'/logs'`, `'/auth/status'`, `'/auth/password'`, `'/pairing/codes'`, `'/install.sh | sh -s -- '`, `'/install.ps1 | iex'`, `createTextNode`, `api('PATCH', '/collectors/'`, `collector_ip`, `last_ip`, `infraPill`} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+	if strings.Contains(js, ".innerHTML") {
+		t.Error("server data must use safe DOM rendering")
+	}
+}
+
+func TestExportUIAndSpeedOptimizations(t *testing.T) {
+	h := NewHandler()
+	index := do(t, h, http.MethodGet, "/").Body.String()
+	for _, want := range []string{
+		`id="export-modal"`,
+		`id="exp-from"`,
+		`id="exp-to"`,
+		`id="exp-collector"`,
+		`id="exp-agent"`,
+		`id="exp-project"`,
+		`id="exp-q"`,
+		`id="exp-btn-xlsx"`,
+		`id="exp-btn-csv"`,
+		`data-action="open-export"`,
+		`data-action="open-export-cal"`,
+		`data-action="open-export-journal"`,
+		`data-action="open-export-bi"`,
+		`data-action="journal-export-csv"`,
+		`data-action="journal-export-xlsx"`,
+		`data-action="refresh-calendar"`,
+		`data-action="refresh-journal"`,
+		`data-action="refresh-analytics"`,
+	} {
+		if !strings.Contains(index, want) {
+			t.Errorf("index.html missing %q", want)
+		}
+	}
+
+	js := do(t, h, http.MethodGet, "/app.js").Body.String()
+	for _, want := range []string{
+		`'/export'`,
+		`format: 'xlsx'`,
+		`format: 'csv'`,
+		`summary_only`,
+		`apiCache`,
+		`cachedGet`,
+		`invalidateCache`,
+		`Content-Disposition`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+	if strings.Contains(js, ".innerHTML") {
+		t.Error("app.js must never use .innerHTML")
 	}
 }

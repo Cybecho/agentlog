@@ -31,8 +31,8 @@ type SQLiteStore struct {
 var _ Repository = (*SQLiteStore)(nil)
 
 // OpenSQLite opens (or creates) the database at path with WAL mode,
-// busy_timeout=5000, foreign_keys=ON and synchronous=NORMAL, then applies
-// pending migrations.
+// busy_timeout=5000, foreign_keys=ON, synchronous=NORMAL, a 32 MB page cache,
+// in-memory temp storage and 128 MB mmap, then applies pending migrations.
 func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("store: empty database path")
@@ -42,6 +42,9 @@ func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "cache_size(-32000)")   // ~32 MB page cache per connection
+	q.Add("_pragma", "temp_store(MEMORY)")   // sorts / temp b-trees in RAM
+	q.Add("_pragma", "mmap_size(134217728)") // 128 MB memory-mapped reads
 	q.Set("_txlock", "immediate")
 	dsn := "file:" + path + "?" + q.Encode()
 
@@ -133,7 +136,7 @@ func (s *SQLiteStore) Close() error { return s.db.Close() }
 
 // ---------------------------------------------------------------- collectors
 
-const collectorCols = `id, name, color, hostname, os, arch, collector_version, token_hash,
+const collectorCols = `id, name, color, hostname, last_ip, os, arch, collector_version, token_hash,
 	approved, revoked, paused, outbox_pending, last_heartbeat_at, last_ingest_at,
 	last_error, runtimes_json, created_at`
 
@@ -143,7 +146,7 @@ func scanCollector(r rowScanner) (Collector, error) {
 	var c Collector
 	var approved, revoked, paused int
 	var runtimes string
-	if err := r.Scan(&c.ID, &c.Name, &c.Color, &c.Hostname, &c.OS, &c.Arch, &c.CollectorVersion,
+	if err := r.Scan(&c.ID, &c.Name, &c.Color, &c.Hostname, &c.LastIP, &c.OS, &c.Arch, &c.CollectorVersion,
 		&c.TokenHash, &approved, &revoked, &paused, &c.OutboxPending, &c.LastHeartbeatAt,
 		&c.LastIngestAt, &c.LastError, &runtimes, &c.CreatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -223,6 +226,39 @@ func (s *SQLiteStore) ApproveCollector(ctx context.Context, id, name, color stri
 		return err
 	})
 	return out, err
+}
+
+// UpdateCollector updates a collector's display name and color.
+// Empty name or color keeps the current value.
+func (s *SQLiteStore) UpdateCollector(ctx context.Context, id, name, color string) (Collector, error) {
+	var out Collector
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE collectors SET
+			name = CASE WHEN ? <> '' THEN ? ELSE name END,
+			color = CASE WHEN ? <> '' THEN ? ELSE color END
+			WHERE id = ?`, name, name, color, color, id)
+		if err != nil {
+			return err
+		}
+		if err := requireAffected(res); err != nil {
+			return err
+		}
+		out, err = scanCollector(tx.QueryRowContext(ctx, `SELECT `+collectorCols+` FROM collectors WHERE id = ?`, id))
+		return err
+	})
+	return out, err
+}
+
+// UpdateCollectorIP records the collector's most recently observed remote IP.
+func (s *SQLiteStore) UpdateCollectorIP(ctx context.Context, id, ip string) error {
+	if ip == "" {
+		return nil
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE collectors SET last_ip = ? WHERE id = ?`, ip, id)
+	if err != nil {
+		return err
+	}
+	return requireAffected(res)
 }
 
 func requireAffected(res sql.Result) error {
@@ -330,8 +366,8 @@ func (s *SQLiteStore) RegisterCollectorWithCode(ctx context.Context, code string
 		if c.CreatedAt == 0 {
 			c.CreatedAt = now
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO collectors(`+collectorCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			c.ID, c.Name, c.Color, c.Hostname, c.OS, c.Arch, c.CollectorVersion, c.TokenHash,
+		_, err = tx.ExecContext(ctx, `INSERT INTO collectors(`+collectorCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			c.ID, c.Name, c.Color, c.Hostname, c.LastIP, c.OS, c.Arch, c.CollectorVersion, c.TokenHash,
 			b2i(c.Approved), b2i(c.Revoked), b2i(c.Paused), c.OutboxPending, c.LastHeartbeatAt,
 			c.LastIngestAt, c.LastError, mustJSON(c.Runtimes), c.CreatedAt)
 		if isConstraintErr(err) {
@@ -345,6 +381,26 @@ func (s *SQLiteStore) RegisterCollectorWithCode(ctx context.Context, code string
 
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// preparer is implemented by *sql.Tx (and *sql.DB).
+type preparer interface {
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
+}
+
+// batchExec returns an exec function for query. For batches (n > 1) on an
+// execer that supports PrepareContext the statement is prepared once and
+// reused; the returned closer must always be called.
+func batchExec(ctx context.Context, x execer, query string, n int) (func(args ...any) (sql.Result, error), func(), error) {
+	if p, ok := x.(preparer); ok && n > 1 {
+		stmt, err := p.PrepareContext(ctx, query)
+		if err != nil {
+			return nil, nil, err
+		}
+		return func(args ...any) (sql.Result, error) { return stmt.ExecContext(ctx, args...) },
+			func() { _ = stmt.Close() }, nil
+	}
+	return func(args ...any) (sql.Result, error) { return x.ExecContext(ctx, query, args...) }, func() {}, nil
 }
 
 const upsertSessionSQL = `INSERT INTO sessions(collector_id, agent, thread_id, parent_ref, source_seq,
@@ -364,11 +420,19 @@ const upsertSessionSQL = `INSERT INTO sessions(collector_id, agent, thread_id, p
 	WHERE excluded.source_seq >= sessions.source_seq`
 
 func upsertSessions(ctx context.Context, x execer, collectorID string, sessions []protocol.SessionMeta, now int64) (accepted, stale int, err error) {
+	if len(sessions) == 0 {
+		return 0, 0, nil
+	}
+	exec, done, err := batchExec(ctx, x, upsertSessionSQL, len(sessions))
+	if err != nil {
+		return 0, 0, err
+	}
+	defer done()
 	for _, m := range sessions {
 		if err := m.Validate(); err != nil {
 			return 0, 0, err
 		}
-		res, err := x.ExecContext(ctx, upsertSessionSQL, collectorID, m.Agent, m.ThreadID, m.ParentRef,
+		res, err := exec(collectorID, m.Agent, m.ThreadID, m.ParentRef,
 			m.SourceSeq, m.ParserVersion, m.Project, m.Title, m.Gateway, m.StartedAt, m.LastActivityAt,
 			mustJSON(m.Evidence), now)
 		if err != nil {
@@ -405,13 +469,21 @@ const upsertEventSQL = `INSERT INTO usage_events(collector_id, agent, thread_id,
 		parser_version = excluded.parser_version`
 
 func upsertEvents(ctx context.Context, x execer, collectorID string, events []protocol.UsageEvent) (int, error) {
+	if len(events) == 0 {
+		return 0, nil
+	}
+	exec, done, err := batchExec(ctx, x, upsertEventSQL, len(events))
+	if err != nil {
+		return 0, err
+	}
+	defer done()
 	n := 0
 	for _, e := range events {
 		if err := e.Validate(); err != nil {
 			return 0, err
 		}
 		t := e.Tokens
-		if _, err := x.ExecContext(ctx, upsertEventSQL, collectorID, e.Agent, e.ThreadID, e.SourceEventID,
+		if _, err := exec(collectorID, e.Agent, e.ThreadID, e.SourceEventID,
 			e.EventTS, e.Model, t.Input, t.Output, t.CacheRead, t.CacheWrite, t.Reasoning,
 			mustJSON(e.ToolCounts), e.ErrorCount, e.Snippet, e.ParserVersion); err != nil {
 			return 0, err
@@ -490,10 +562,28 @@ func (s *SQLiteStore) Ingest(ctx context.Context, collectorID string, hb *protoc
 
 // ---------------------------------------------------------------- queries
 
+const sessionCols = `collector_id, agent, thread_id, parent_ref, source_seq, parser_version, project, title,
+		gateway, started_at, last_activity_at, evidence_json`
+
+func scanSessions(rows *sql.Rows, out []protocol.SessionMeta) ([]protocol.SessionMeta, error) {
+	defer rows.Close()
+	for rows.Next() {
+		var m protocol.SessionMeta
+		var ev string
+		if err := rows.Scan(&m.CollectorID, &m.Agent, &m.ThreadID, &m.ParentRef, &m.SourceSeq,
+			&m.ParserVersion, &m.Project, &m.Title, &m.Gateway, &m.StartedAt, &m.LastActivityAt, &ev); err != nil {
+			return nil, err
+		}
+		m.Schema = protocol.SchemaVersion
+		_ = json.Unmarshal([]byte(ev), &m.Evidence)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // ListSessions returns sessions matching the filter.
 func (s *SQLiteStore) ListSessions(ctx context.Context, f SessionFilter) ([]protocol.SessionMeta, error) {
-	q := `SELECT collector_id, agent, thread_id, parent_ref, source_seq, parser_version, project, title,
-		gateway, started_at, last_activity_at, evidence_json FROM sessions WHERE 1=1`
+	q := `SELECT ` + sessionCols + ` FROM sessions WHERE 1=1`
 	var args []any
 	if f.CollectorID != "" {
 		q += ` AND collector_id = ?`
@@ -508,20 +598,135 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, f SessionFilter) ([]prot
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []protocol.SessionMeta
+	return scanSessions(rows, nil)
+}
+
+const (
+	// sessionLookupChunk keeps IN (...) lists well below SQLite's bound
+	// parameter limit.
+	sessionLookupChunk = 500
+	// maxParentHops bounds parent_ref chasing. The visited set already
+	// guarantees termination (cycles included); this is only a safety net and
+	// is far deeper than any real subagent nesting.
+	maxParentHops = 256
+)
+
+type sessionPair struct{ collector, agent string }
+
+// ListSessionsByThreads loads the sessions for threadIDs plus all of their
+// parent_ref ancestors (same collector and agent), chunked and keyed by the
+// (collector_id, agent, thread_id) primary key. Results are ordered like
+// ListSessions.
+func (s *SQLiteStore) ListSessionsByThreads(ctx context.Context, collectorID, agent string, threadIDs []string) ([]protocol.SessionMeta, error) {
+	want := uniqueNonEmpty(threadIDs)
+	if len(want) == 0 {
+		return []protocol.SessionMeta{}, nil
+	}
+	// Resolve the (collector, agent) pairs first so every lookup below is a
+	// primary-key probe instead of a scan on the non-leading thread_id column.
+	pq := `SELECT DISTINCT collector_id, agent FROM sessions WHERE 1=1`
+	var pargs []any
+	if collectorID != "" {
+		pq += ` AND collector_id = ?`
+		pargs = append(pargs, collectorID)
+	}
+	if agent != "" {
+		pq += ` AND agent = ?`
+		pargs = append(pargs, agent)
+	}
+	rows, err := s.db.QueryContext(ctx, pq, pargs...)
+	if err != nil {
+		return nil, err
+	}
+	var pairs []sessionPair
 	for rows.Next() {
-		var m protocol.SessionMeta
-		var ev string
-		if err := rows.Scan(&m.CollectorID, &m.Agent, &m.ThreadID, &m.ParentRef, &m.SourceSeq,
-			&m.ParserVersion, &m.Project, &m.Title, &m.Gateway, &m.StartedAt, &m.LastActivityAt, &ev); err != nil {
+		var p sessionPair
+		if err := rows.Scan(&p.collector, &p.agent); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		m.Schema = protocol.SchemaVersion
-		_ = json.Unmarshal([]byte(ev), &m.Evidence)
-		out = append(out, m)
+		pairs = append(pairs, p)
 	}
-	return out, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	var out []protocol.SessionMeta
+	for _, p := range pairs {
+		queried := make(map[string]bool, len(want))
+		for _, t := range want {
+			queried[t] = true
+		}
+		frontier := want
+		for hop := 0; len(frontier) > 0 && hop <= maxParentHops; hop++ {
+			start := len(out)
+			out, err = s.sessionsByPair(ctx, p, frontier, out)
+			if err != nil {
+				return nil, err
+			}
+			var next []string
+			for _, m := range out[start:] {
+				parent := strings.TrimSpace(m.ParentRef)
+				if parent == "" || parent == m.ThreadID || queried[parent] {
+					continue
+				}
+				queried[parent] = true // visited set: cycles terminate
+				next = append(next, parent)
+			}
+			frontier = next
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.CollectorID != b.CollectorID {
+			return a.CollectorID < b.CollectorID
+		}
+		if a.Agent != b.Agent {
+			return a.Agent < b.Agent
+		}
+		return a.ThreadID < b.ThreadID
+	})
+	if out == nil {
+		out = []protocol.SessionMeta{}
+	}
+	return out, nil
+}
+
+func (s *SQLiteStore) sessionsByPair(ctx context.Context, p sessionPair, threadIDs []string, out []protocol.SessionMeta) ([]protocol.SessionMeta, error) {
+	for start := 0; start < len(threadIDs); start += sessionLookupChunk {
+		ids := threadIDs[start:min(start+sessionLookupChunk, len(threadIDs))]
+		args := make([]any, 0, len(ids)+2)
+		args = append(args, p.collector, p.agent)
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		rows, err := s.db.QueryContext(ctx, `SELECT `+sessionCols+` FROM sessions
+			WHERE collector_id = ? AND agent = ? AND thread_id IN (`+ph+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		if out, err = scanSessions(rows, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func uniqueNonEmpty(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, v := range in {
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func eventWhere(f EventFilter) (string, []any) {
@@ -750,13 +955,67 @@ func (s *SQLiteStore) BackupTo(ctx context.Context, dstPath string) error {
 	return nil
 }
 
-// ActivityDays aggregates timestamps in Go so IANA timezone and DST rules apply.
+// activityBucketSec is the default aggregation bucket for ActivityDays.
+const activityBucketSec = 1800
+
+// activityBucket returns the largest bucket size (dividing 1800 s) such that
+// no local-date boundary and no UTC-offset transition of loc within
+// [from, to) falls strictly inside a bucket. Every zone with a whole- or
+// half-hour offset keeps 1800 s; zones such as Asia/Kathmandu (+05:45) or
+// historical LMT offsets degrade to a finer bucket, so the result is always
+// exactly equal to per-event date assignment.
+func activityBucket(from, to int64, loc *time.Location) int64 {
+	b := int64(activityBucketSec)
+	t := time.Unix(from, 0).In(loc)
+	for range 4096 { // zone periods within the range; a few per year at most
+		_, off := t.Zone()
+		b = gcd64(b, int64(off))
+		_, end := t.ZoneBounds()
+		if end.IsZero() || end.Unix() >= to {
+			break
+		}
+		b = gcd64(b, end.Unix())
+		t = end.In(loc)
+	}
+	if b <= 0 {
+		return 1
+	}
+	return b
+}
+
+func gcd64(a, b int64) int64 {
+	if a < 0 {
+		a = -a
+	}
+	if b < 0 {
+		b = -b
+	}
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// ActivityDays aggregates usage per local calendar day in loc. SQLite groups
+// events into fixed UTC buckets (normally 30 minutes, via the covering index
+// idx_usage_events_ts_agg); Go then maps each bucket to its local date, which
+// keeps IANA timezone and DST rules exact (see activityBucket).
 func (s *SQLiteStore) ActivityDays(ctx context.Context, from, to int64, loc *time.Location) (int64, int64, []protocol.ActivityDay, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
 	var first, last int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(event_ts),0), COALESCE(MAX(event_ts),0) FROM usage_events`).Scan(&first, &last); err != nil {
 		return 0, 0, nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT event_ts, agent, input_tokens + output_tokens + reasoning_tokens, input_tokens + output_tokens + reasoning_tokens + cache_read_tokens + cache_write_tokens FROM usage_events WHERE event_ts >= ? AND event_ts < ?`, from, to)
+	if from >= to {
+		return first, last, []protocol.ActivityDay{}, nil
+	}
+	bucket := activityBucket(from, to, loc)
+	rows, err := s.db.QueryContext(ctx, `SELECT (event_ts / ?) * ? AS bucket_ts, agent, COUNT(*),
+		COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens),0),
+		COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens + cache_read_tokens + cache_write_tokens),0)
+		FROM usage_events WHERE event_ts >= ? AND event_ts < ? GROUP BY bucket_ts, agent`, bucket, bucket, from, to)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -764,9 +1023,9 @@ func (s *SQLiteStore) ActivityDays(ctx context.Context, from, to int64, loc *tim
 	days := map[string]*protocol.ActivityDay{}
 	agents := map[string]map[string]bool{}
 	for rows.Next() {
-		var ts, non, total int64
+		var ts, count, non, total int64
 		var agent string
-		if err := rows.Scan(&ts, &agent, &non, &total); err != nil {
+		if err := rows.Scan(&ts, &agent, &count, &non, &total); err != nil {
 			return 0, 0, nil, err
 		}
 		date := time.Unix(ts, 0).In(loc).Format("2006-01-02")
@@ -776,7 +1035,7 @@ func (s *SQLiteStore) ActivityDays(ctx context.Context, from, to int64, loc *tim
 			days[date] = d
 			agents[date] = map[string]bool{}
 		}
-		d.Events++
+		d.Events += int(count)
 		d.NonCacheTokens += non
 		d.TotalTokens += total
 		agents[date][agent] = true

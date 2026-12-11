@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -318,5 +320,253 @@ func TestMigrationFromV1PreservesPairingCodes(t *testing.T) {
 	c, err := s.GetCollector(ctx, "legacy")
 	if err != nil || !c.Approved {
 		t.Fatalf("collector=%+v err=%v", c, err)
+	}
+	v, err := s.SchemaVersion(ctx)
+	if err != nil || v != len(migrations) {
+		t.Fatalf("schema version=%d want %d err=%v", v, len(migrations), err)
+	}
+	if err := s.UpdateCollectorIP(ctx, "legacy", "198.51.100.10"); err != nil {
+		t.Fatalf("UpdateCollectorIP: %v", err)
+	}
+	updated, err := s.UpdateCollector(ctx, "legacy", "Lab Node", "#10b981")
+	if err != nil {
+		t.Fatalf("UpdateCollector: %v", err)
+	}
+	if updated.Name != "Lab Node" || updated.Color != "#10b981" || updated.LastIP != "198.51.100.10" {
+		t.Fatalf("updated=%+v", updated)
+	}
+	if _, err := s.UpdateCollector(ctx, "missing", "X", "#111111"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("want ErrNotFound, got %v", err)
+	}
+}
+
+func TestMigrationV4Indexes(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	for _, name := range []string{"idx_sessions_activity", "idx_sessions_collector_activity", "idx_usage_events_ts_agg"} {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, name).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("index %s: n=%d err=%v", name, n, err)
+		}
+	}
+	// The bucketed ActivityDays aggregation must be served by the covering index.
+	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT (event_ts / 1800) * 1800 AS bucket_ts, agent, COUNT(*),
+		COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens),0),
+		COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens + cache_read_tokens + cache_write_tokens),0)
+		FROM usage_events WHERE event_ts >= 0 AND event_ts < 10 GROUP BY bucket_ts, agent`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	plan := ""
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "\n"
+	}
+	if !strings.Contains(plan, "COVERING INDEX idx_usage_events_ts_agg") {
+		t.Fatalf("plan does not use covering index:\n%s", plan)
+	}
+	var mmap, temp int64
+	_ = s.db.QueryRowContext(ctx, `PRAGMA temp_store`).Scan(&temp)
+	_ = s.db.QueryRowContext(ctx, `PRAGMA mmap_size`).Scan(&mmap)
+	if temp != 2 || mmap != 134217728 {
+		t.Fatalf("temp_store=%d mmap_size=%d", temp, mmap)
+	}
+}
+
+func sess(agent, thread, parent string) protocol.SessionMeta {
+	return protocol.SessionMeta{Schema: protocol.SchemaVersion, Agent: agent, ThreadID: thread, ParentRef: parent,
+		SourceSeq: 1, StartedAt: 1, LastActivityAt: 2, Project: "p-" + thread}
+}
+
+func threadSet(ms []protocol.SessionMeta) string {
+	var parts []string
+	for _, m := range ms {
+		parts = append(parts, m.CollectorID+"/"+m.Agent+"/"+m.ThreadID)
+	}
+	return strings.Join(parts, ",")
+}
+
+func TestListSessionsByThreadsParentChainsAndCycles(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	registerTest(t, s, "c1", "tok1")
+	registerTest(t, s, "c2", "tok2")
+	// c1/claude: leaf -> mid -> top -> root (multi-hop chain), plus an
+	// unrelated session and a 3-cycle x -> y -> z -> x.
+	c1 := []protocol.SessionMeta{
+		sess("claude", "leaf", "mid"), sess("claude", "mid", "top"), sess("claude", "top", "root"),
+		sess("claude", "root", ""), sess("claude", "other", ""),
+		sess("claude", "x", "y"), sess("claude", "y", "z"), sess("claude", "z", "x"),
+		sess("claude", "self", "self"), sess("claude", "orphan", "missing-parent"),
+		sess("codex", "leaf", "root"), // same thread id, different agent, own chain
+		sess("codex", "root", ""),
+	}
+	if _, err := s.Ingest(ctx, "c1", nil, c1, nil, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Ingest(ctx, "c2", nil, []protocol.SessionMeta{sess("claude", "leaf", "")}, nil, 1000); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.ListSessionsByThreads(ctx, "c1", "claude", []string{"leaf", "leaf", ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "c1/claude/leaf,c1/claude/mid,c1/claude/root,c1/claude/top"; threadSet(got) != want {
+		t.Fatalf("chain: got %s want %s", threadSet(got), want)
+	}
+	if got[0].Project != "p-leaf" || got[0].Schema != protocol.SchemaVersion {
+		t.Fatalf("session fields not loaded: %+v", got[0])
+	}
+
+	got, err = s.ListSessionsByThreads(ctx, "c1", "claude", []string{"x", "self", "orphan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "c1/claude/orphan,c1/claude/self,c1/claude/x,c1/claude/y,c1/claude/z"; threadSet(got) != want {
+		t.Fatalf("cycle: got %s want %s", threadSet(got), want)
+	}
+
+	// No collector/agent filter: every pair is chased independently.
+	got, err = s.ListSessionsByThreads(ctx, "", "", []string{"leaf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "c1/claude/leaf,c1/claude/mid,c1/claude/root,c1/claude/top,c1/codex/leaf,c1/codex/root,c2/claude/leaf"; threadSet(got) != want {
+		t.Fatalf("unfiltered: got %s want %s", threadSet(got), want)
+	}
+
+	if got, err = s.ListSessionsByThreads(ctx, "", "", nil); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty: %v %v", got, err)
+	}
+}
+
+func TestListSessionsByThreadsChunking(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	registerTest(t, s, "c1", "tok1")
+	var ms []protocol.SessionMeta
+	var ids []string
+	for i := 0; i < 1203; i++ {
+		id := fmt.Sprintf("t%05d", i)
+		parent := ""
+		if i > 0 {
+			parent = fmt.Sprintf("t%05d", i-1) // one long 1,203-hop chain
+		}
+		ms = append(ms, sess("claude", id, parent))
+		if i%2 == 0 {
+			ids = append(ids, id)
+		}
+	}
+	if _, err := s.Ingest(ctx, "c1", nil, ms, nil, 1000); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListSessionsByThreads(ctx, "c1", "claude", ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(ms) {
+		t.Fatalf("got %d sessions want %d", len(got), len(ms))
+	}
+}
+
+// activityDaysNaive is the reference implementation: per-event date assignment in Go.
+func activityDaysNaive(t *testing.T, s *SQLiteStore, from, to int64, loc *time.Location) map[string]protocol.ActivityDay {
+	t.Helper()
+	rows, err := s.db.Query(`SELECT event_ts, agent, input_tokens + output_tokens + reasoning_tokens,
+		input_tokens + output_tokens + reasoning_tokens + cache_read_tokens + cache_write_tokens
+		FROM usage_events WHERE event_ts >= ? AND event_ts < ?`, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]protocol.ActivityDay{}
+	for rows.Next() {
+		var ts, non, total int64
+		var agent string
+		if err := rows.Scan(&ts, &agent, &non, &total); err != nil {
+			t.Fatal(err)
+		}
+		date := time.Unix(ts, 0).In(loc).Format("2006-01-02")
+		d := out[date]
+		d.Date = date
+		d.Events++
+		d.NonCacheTokens += non
+		d.TotalTokens += total
+		out[date] = d
+	}
+	return out
+}
+
+func TestActivityDaysBucketedTimezoneExact(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	registerTest(t, s, "c1", "tok1")
+	seoul, _ := time.LoadLocation("Asia/Seoul")
+	// 2026-12-10 00:00 KST == 2026-12-09 15:00 UTC.
+	midnight := time.Date(2026, 12, 10, 0, 0, 0, 0, seoul).Unix()
+	evs := []protocol.UsageEvent{
+		{Agent: "claude", ThreadID: "t", SourceEventID: "a", EventTS: midnight - 1, Tokens: protocol.TokenUsage{Input: 1}},          // 23:59:59 KST Dec 9
+		{Agent: "claude", ThreadID: "t", SourceEventID: "b", EventTS: midnight, Tokens: protocol.TokenUsage{Input: 10}},             // 00:00:00 KST Dec 10
+		{Agent: "codex", ThreadID: "t", SourceEventID: "c", EventTS: midnight + 1799, Tokens: protocol.TokenUsage{Output: 100}},     // same bucket
+		{Agent: "codex", ThreadID: "t", SourceEventID: "d", EventTS: midnight - 1800, Tokens: protocol.TokenUsage{CacheRead: 1000}}, // 23:30 KST Dec 9
+	}
+	if _, err := s.UpsertEvents(ctx, "c1", evs); err != nil {
+		t.Fatal(err)
+	}
+	from, to := midnight-86400, midnight+86400
+	_, _, days, err := s.ActivityDays(ctx, from, to, seoul)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(days) != 2 || days[0].Date != "2026-12-09" || days[0].Events != 2 || days[0].NonCacheTokens != 1 || days[0].TotalTokens != 1001 ||
+		strings.Join(days[0].Agents, ",") != "claude,codex" ||
+		days[1].Date != "2026-12-10" || days[1].Events != 2 || days[1].NonCacheTokens != 110 || days[1].TotalTokens != 110 {
+		t.Fatalf("KST days=%+v", days)
+	}
+	// Same events in UTC all fall on 2026-12-09.
+	_, _, days, err = s.ActivityDays(ctx, from, to, time.UTC)
+	if err != nil || len(days) != 1 || days[0].Date != "2026-12-09" || days[0].Events != 4 {
+		t.Fatalf("UTC days=%+v err=%v", days, err)
+	}
+
+	// Randomized parity with per-event assignment across DST and odd-offset zones.
+	var more []protocol.UsageEvent
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+	r := uint64(42)
+	for i := 0; i < 3000; i++ {
+		r = r*6364136223846793005 + 1442695040888963407
+		ts := base + int64(r>>33)%(365*86400)
+		more = append(more, protocol.UsageEvent{Agent: []string{"claude", "codex", "gemini"}[i%3], ThreadID: "r",
+			SourceEventID: fmt.Sprint("r", i), EventTS: ts, Tokens: protocol.TokenUsage{Input: int64(i % 7), CacheWrite: int64(i % 5)}})
+	}
+	if _, err := s.UpsertEvents(ctx, "c1", more); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Asia/Seoul", "America/New_York", "Europe/London", "Australia/Lord_Howe", "Asia/Kathmandu", "America/St_Johns", "UTC"} {
+		loc, err := time.LoadLocation(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		from, to := base-86400, base+367*86400
+		_, _, days, err := s.ActivityDays(ctx, from, to, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := activityDaysNaive(t, s, from, to, loc)
+		if len(days) != len(want) {
+			t.Fatalf("%s: %d days want %d", name, len(days), len(want))
+		}
+		for _, d := range days {
+			w := want[d.Date]
+			if d.Events != w.Events || d.NonCacheTokens != w.NonCacheTokens || d.TotalTokens != w.TotalTokens {
+				t.Fatalf("%s %s: got %+v want %+v", name, d.Date, d, w)
+			}
+		}
 	}
 }

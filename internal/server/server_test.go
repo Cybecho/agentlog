@@ -681,3 +681,53 @@ func TestActivityDaysTimezoneAndBounds(t *testing.T) {
 	p := newEnv(t, Config{AuthMode: AuthProxyHeader}, nil)
 	p.mustCode(p.do("GET", "/api/v1/activity-days", nil, nil), 401)
 }
+
+func TestCollectorUpdateAndIPTracking(t *testing.T) {
+	e := newEnv(t, Config{AuthMode: AuthNone}, nil)
+	var pc protocol.PairCodeResponse
+	e.mustCode(e.do("POST", "/api/v1/pairing/codes", map[string]any{"auto_approve": true}, nil), 200).decode(t, &pc)
+
+	var reg protocol.PairRegisterResponse
+	e.mustCode(e.do("POST", "/api/v1/pairing/register", protocol.PairRegisterRequest{
+		Code: pc.Code, Hostname: "localhost.localdomain", OS: "linux", Arch: "amd64", CollectorVersion: "0.3.0",
+	}, map[string]string{"X-Forwarded-For": "203.0.113.42"}), 200).decode(t, &reg)
+
+	var info protocol.CollectorInfo
+	e.mustCode(e.do("GET", "/api/v1/collectors/"+reg.CollectorID, nil, nil), 200).decode(t, &info)
+	if info.LastIP != "203.0.113.42" || info.Name != "localhost.localdomain" {
+		t.Fatalf("initial collector=%+v", info)
+	}
+
+	// Rename & recolor via PATCH
+	e.mustCode(e.do("PATCH", "/api/v1/collectors/"+reg.CollectorID, map[string]string{}, nil), 400)
+	e.mustCode(e.do("PATCH", "/api/v1/collectors/"+reg.CollectorID, map[string]string{"name": "rocky10", "color": "not-hex"}, nil), 400)
+	e.mustCode(e.do("PATCH", "/api/v1/collectors/nonexistent", map[string]string{"name": "rocky10"}, nil), 404)
+	e.mustCode(e.do("PATCH", "/api/v1/collectors/"+reg.CollectorID, map[string]string{"name": "rocky10-research", "color": "#10b981"}, nil), 200).decode(t, &info)
+	if info.Name != "rocky10-research" || info.Color != "#10b981" || info.LastIP != "203.0.113.42" {
+		t.Fatalf("patched collector=%+v", info)
+	}
+
+	// Ingest from new IP updates last_ip and propagates to blocks & metrics.
+	now := e.now.Load()
+	hdr := bearer(reg.Token)
+	hdr["X-Real-IP"] = "198.51.100.77"
+	e.mustCode(e.do("POST", "/api/v1/ingest", protocol.IngestRequest{
+		Schema: protocol.SchemaVersion,
+		Events: []protocol.UsageEvent{{
+			Agent: "claude", ThreadID: "t1", SourceEventID: "e1", EventTS: now - 300,
+			Tokens: protocol.TokenUsage{Input: 100, Output: 50},
+		}},
+	}, hdr), 200)
+
+	var br protocol.BlocksResponse
+	e.mustCode(e.do("GET", "/api/v1/blocks?q=198.51.100.77", nil, nil), 200).decode(t, &br)
+	if len(br.Blocks) != 1 || br.Blocks[0].CollectorName != "rocky10-research" || br.Blocks[0].CollectorColor != "#10b981" || br.Blocks[0].CollectorIP != "198.51.100.77" {
+		t.Fatalf("blocks=%+v", br.Blocks)
+	}
+
+	var mr protocol.MetricsResponse
+	e.mustCode(e.do("GET", "/api/v1/metrics?days=7", nil, nil), 200).decode(t, &mr)
+	if len(mr.InfraHourly) != 1 || mr.InfraHourly[0].CollectorName != "rocky10-research" || mr.InfraHourly[0].CollectorIP != "198.51.100.77" {
+		t.Fatalf("infra_hourly=%+v", mr.InfraHourly)
+	}
+}

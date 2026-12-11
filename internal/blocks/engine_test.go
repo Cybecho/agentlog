@@ -2,6 +2,7 @@ package blocks
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -205,5 +206,105 @@ func TestEngineComputeWithCacheAndFilters(t *testing.T) {
 	}
 	if _, err := eng.FindBlock(ctx, "blk_nope", 15, "", time.Unix(ts(12, 0), 0)); err != ErrBlockNotFound {
 		t.Fatalf("find missing: %v", err)
+	}
+}
+
+// TestComputeScopedSessionsParity verifies that loading only event threads
+// plus their parent_ref ancestors (ListSessionsByThreads) yields blocks that
+// are identical to roll-up over the full session table.
+func TestComputeScopedSessionsParity(t *testing.T) {
+	ctx := context.Background()
+	repo, err := store.OpenSQLite(ctx, filepath.Join(t.TempDir(), "p.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	for i, id := range []string{"c1", "c2"} {
+		code := []string{"111111", "222222"}[i]
+		if err := repo.CreatePairingCode(ctx, code, 1<<40); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.RegisterCollectorWithCode(ctx, code, 1, store.Collector{ID: id, Hostname: id, TokenHash: "h" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkSess := func(thread, parent, project string) protocol.SessionMeta {
+		return protocol.SessionMeta{Agent: "claude", ThreadID: thread, ParentRef: parent, Project: project,
+			Evidence: protocol.SessionEvidence{FilesTouched: []string{thread + ".go"}}}
+	}
+	sessions := []protocol.SessionMeta{
+		mkSess("root", "", "alpha"), mkSess("child", "root", ""), mkSess("grand", "child", ""),
+		mkSess("a", "b", "cyc"), mkSess("b", "c", ""), mkSess("c", "a", ""), // cycle
+		mkSess("orphan", "not-arrived", "orph"),
+		mkSess("self", "self", "self"),
+		mkSess("unrelated", "", "noise"),
+	}
+	// A 40-hop chain: deeper than any fixed small hop limit.
+	for i := 0; i < 40; i++ {
+		parent := ""
+		if i > 0 {
+			parent = fmt.Sprintf("deep%02d", i-1)
+		}
+		sessions = append(sessions, mkSess(fmt.Sprintf("deep%02d", i), parent, map[bool]string{true: "deep"}[i == 0]))
+	}
+	if _, _, err := repo.UpsertSessions(ctx, "c1", sessions); err != nil {
+		t.Fatal(err)
+	}
+	// Same thread IDs under a different collector with a different tree.
+	if _, _, err := repo.UpsertSessions(ctx, "c2", []protocol.SessionMeta{mkSess("grand", "", "other"), mkSess("child", "grand", "")}); err != nil {
+		t.Fatal(err)
+	}
+	evs := []protocol.UsageEvent{
+		ev("grand", "1", ts(10, 0), 5), ev("child", "2", ts(10, 3), 5),
+		ev("c", "3", ts(11, 0), 1), ev("orphan", "4", ts(12, 0), 1), ev("self", "5", ts(13, 0), 1),
+		ev("deep39", "6", ts(14, 0), 1), ev("ghost", "7", ts(15, 0), 1),
+	}
+	if _, err := repo.UpsertEvents(ctx, "c1", evs); err != nil {
+		t.Fatal(err)
+	}
+	c2ev := ev("child", "8", ts(10, 1), 9)
+	c2ev.CollectorID = "c2"
+	if _, err := repo.UpsertEvents(ctx, "c2", []protocol.UsageEvent{c2ev}); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(repo)
+	for _, q := range []Query{
+		{FromTS: ts(0, 0), ToTS: ts(23, 59)},
+		{FromTS: ts(0, 0), ToTS: ts(23, 59), CollectorID: "c1"},
+		{FromTS: ts(0, 0), ToTS: ts(23, 59), CollectorID: "c2", Agent: "claude"},
+		{FromTS: ts(10, 2), ToTS: ts(14, 30)},
+	} {
+		got, err := eng.Compute(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, err := repo.ListSessions(ctx, store.SessionFilter{CollectorID: q.CollectorID, Agent: q.Agent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		allEvents, _ := repo.ListEvents(ctx, store.EventFilter{FromTS: q.FromTS, ToTS: q.ToTS, CollectorID: q.CollectorID, Agent: q.Agent})
+		want := BuildBlocks(all, allEvents, DefaultIdleGapMinutes, kst)
+		if len(got.Blocks) != len(want) {
+			t.Fatalf("query %+v: got %d blocks want %d", q, len(got.Blocks), len(want))
+		}
+		for i := range want {
+			g, w := got.Blocks[i], want[i]
+			if g.BlockID != w.BlockID || g.EvidenceHash != w.EvidenceHash || g.RuleSummary != w.RuleSummary ||
+				g.RootThreadID != w.RootThreadID || strings.Join(g.ChildThreadIDs, ",") != strings.Join(w.ChildThreadIDs, ",") ||
+				strings.Join(g.FilesTouched, ",") != strings.Join(w.FilesTouched, ",") || g.Project != w.Project {
+				t.Fatalf("query %+v block %d differs:\n got=%+v\nwant=%+v", q, i, g, w)
+			}
+		}
+	}
+	// deep chain must roll up to its true root
+	resp, _ := eng.Compute(ctx, Query{FromTS: ts(13, 30), ToTS: ts(14, 30), CollectorID: "c1"})
+	if len(resp.Blocks) != 1 || resp.Blocks[0].RootThreadID != "deep00" || resp.Blocks[0].Project != "deep" {
+		t.Fatalf("deep chain: %+v", resp.Blocks)
+	}
+	// empty window short-circuits with a well-formed response
+	empty, err := eng.Compute(ctx, Query{FromTS: ts(20, 0), ToTS: ts(21, 0)})
+	if err != nil || empty.Blocks == nil || len(empty.Blocks) != 0 || empty.TokensByAgent == nil || empty.Timezone != "Asia/Seoul" {
+		t.Fatalf("empty=%+v err=%v", empty, err)
 	}
 }

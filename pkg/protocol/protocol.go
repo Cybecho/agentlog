@@ -153,6 +153,7 @@ type RuntimeHealth struct {
 type HeartbeatPayload struct {
 	CollectorVersion string                   `json:"collector_version"`
 	Hostname         string                   `json:"hostname"`
+	LastIP           string                   `json:"last_ip,omitempty"`
 	OS               string                   `json:"os"`
 	Arch             string                   `json:"arch"`
 	OutboxPending    int                      `json:"outbox_pending"`
@@ -218,6 +219,12 @@ type PairApproveRequest struct {
 	Color string `json:"color"`
 }
 
+// CollectorUpdateRequest updates a collector's display name and color from the UI.
+type CollectorUpdateRequest struct {
+	Name  string `json:"name"`
+	Color string `json:"color"`
+}
+
 // CollectorRotateResponse returns a newly minted Bearer token once.
 type CollectorRotateResponse struct {
 	CollectorID string `json:"collector_id"`
@@ -230,6 +237,7 @@ type CollectorInfo struct {
 	Name             string                   `json:"name"`
 	Color            string                   `json:"color"`
 	Hostname         string                   `json:"hostname"`
+	LastIP           string                   `json:"last_ip,omitempty"`
 	OS               string                   `json:"os"`
 	Arch             string                   `json:"arch"`
 	CollectorVersion string                   `json:"collector_version"`
@@ -260,6 +268,7 @@ type WorkBlock struct {
 	CollectorID    string         `json:"collector_id"`
 	CollectorName  string         `json:"collector_name"`
 	CollectorColor string         `json:"collector_color"`
+	CollectorIP    string         `json:"collector_ip,omitempty"`
 	Agent          string         `json:"agent"`
 	RootThreadID   string         `json:"root_thread_id"`
 	ChildThreadIDs []string       `json:"child_thread_ids,omitempty"`
@@ -326,6 +335,94 @@ type ActivityDaysResponse struct {
 	FirstTS  int64         `json:"first_ts"`
 	LastTS   int64         `json:"last_ts"`
 	Days     []ActivityDay `json:"days"`
+}
+
+// DailyMetric aggregates token usage and active time for a single day in BI charts.
+type DailyMetric struct {
+	Date            string           `json:"date"`
+	Blocks          int              `json:"blocks"`
+	ActiveSec       int64            `json:"active_sec"`
+	NonCacheTokens  int64            `json:"non_cache_tokens"`
+	CacheReadTokens int64            `json:"cache_read_tokens"`
+	TotalTokens     int64            `json:"total_tokens"`
+	ByAgent         map[string]int64 `json:"by_agent,omitempty"`
+}
+
+// AgentMetric summarizes resource consumption and cache efficiency per agent.
+type AgentMetric struct {
+	Agent        string     `json:"agent"`
+	Blocks       int        `json:"blocks"`
+	ActiveSec    int64      `json:"active_sec"`
+	Tokens       TokenUsage `json:"tokens"`
+	CacheHitRate float64    `json:"cache_hit_rate"`
+	ToolCalls    int        `json:"tool_calls"`
+	Errors       int        `json:"errors"`
+	SharePct     float64    `json:"share_pct"`
+}
+
+// InfraHourlyMetric represents 24-hour utilization for one collector machine.
+type InfraHourlyMetric struct {
+	CollectorID    string     `json:"collector_id"`
+	CollectorName  string     `json:"collector_name"`
+	CollectorColor string     `json:"collector_color"`
+	CollectorIP    string     `json:"collector_ip,omitempty"`
+	Status         string     `json:"status"`
+	Blocks         int        `json:"blocks"`
+	ActiveSec      int64      `json:"active_sec"`
+	Tokens         TokenUsage `json:"tokens"`
+	HourlyMinutes  [24]int    `json:"hourly_minutes"`
+	HourlyEvents   [24]int    `json:"hourly_events"`
+}
+
+// ProjectMetric summarizes activity and tool usage per project.
+type ProjectMetric struct {
+	Project   string     `json:"project"`
+	Blocks    int        `json:"blocks"`
+	ActiveSec int64      `json:"active_sec"`
+	Tokens    TokenUsage `json:"tokens"`
+	ToolCalls int        `json:"tool_calls"`
+	Errors    int        `json:"errors"`
+	Agents    []string   `json:"agents,omitempty"`
+}
+
+// MetricsResponse is returned by GET /api/v1/metrics for the BI & analytics page.
+type MetricsResponse struct {
+	FromTS              int64               `json:"from_ts"`
+	ToTS                int64               `json:"to_ts"`
+	Days                int                 `json:"days"`
+	Timezone            string              `json:"timezone"`
+	TotalBlocks         int                 `json:"total_blocks"`
+	TotalActiveSec      int64               `json:"total_active_sec"`
+	AvgBlockDurationSec int64               `json:"avg_block_duration_sec"`
+	TotalTokens         TokenUsage          `json:"total_tokens"`
+	CacheHitRate        float64             `json:"cache_hit_rate"`
+	CacheSavedTokens    int64               `json:"cache_saved_tokens"`
+	TotalToolCalls      int                 `json:"total_tool_calls"`
+	TotalErrors         int                 `json:"total_errors"`
+	ToolSuccessRate     float64             `json:"tool_success_rate"`
+	ParallelismPeak     int                 `json:"parallelism_peak"`
+	ActiveCollectors    int                 `json:"active_collectors"`
+	AnomalyCount        int                 `json:"anomaly_count"`
+	DailyTrend          []DailyMetric       `json:"daily_trend"`
+	AgentEfficiency     []AgentMetric       `json:"agent_efficiency"`
+	InfraHourly         []InfraHourlyMetric `json:"infra_hourly"`
+	ProjectMetrics      []ProjectMetric     `json:"project_metrics"`
+}
+
+// LogEntry represents one structured server log record exposed by GET /api/v1/logs.
+type LogEntry struct {
+	Seq   int64          `json:"seq"`
+	Time  string         `json:"time"`
+	Level string         `json:"level"`
+	Msg   string         `json:"msg"`
+	Attrs map[string]any `json:"attrs,omitempty"`
+}
+
+// LogsResponse is returned by GET /api/v1/logs for the live server log viewer.
+type LogsResponse struct {
+	TotalBuffered int            `json:"total_buffered"`
+	Counts        map[string]int `json:"counts"`
+	Entries       []LogEntry     `json:"entries"`
 }
 
 // LLMConfig configures the optional OpenAI-compatible async summarizer.

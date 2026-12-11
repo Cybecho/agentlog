@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>AgentLog</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Alata&amp;family=Instrument+Sans:wght@400;500;600;700&amp;family=Spline+Sans+Mono:wght@400;500;600&amp;family=Material+Symbols+Outlined&amp;display=swap">
   <link rel="stylesheet" href="app.css">
   <script>
     // Apply saved theme before first paint to avoid flashing.
@@ -19,19 +20,22 @@
 </head>
 <body>
   <a class="skip-link" href="#main">본문으로 건너뛰기</a>
-  <header class="topbar">
+  <button id="mobile-menu" class="mobile-menu btn" type="button" aria-label="메뉴 열기">☰ AgentLog</button>
+  <header class="topbar" id="sidebar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">◆</span>
-      <span class="brand-name">AgentLog</span>
+      <span class="brand-name">AgentLog</span><button id="sidebar-collapse" class="btn" type="button" aria-label="사이드바 접기">‹</button>
     </div>
     <nav class="tabs" role="tablist" aria-label="주 메뉴">
       <button class="tab" role="tab" data-tab="dashboard" aria-selected="true">대시보드</button>
       <button class="tab" role="tab" data-tab="calendar" aria-selected="false">캘린더</button>
-      <button class="tab" role="tab" data-tab="journal" aria-selected="false">일지</button>
+      <button class="tab" role="tab" data-tab="journal" aria-selected="false">일간 일지</button>
+      <button class="tab" role="tab" data-tab="analytics" aria-selected="false">통계 / BI &amp; LOG</button>
       <button class="tab" role="tab" data-tab="devices" aria-selected="false">페어링·기기</button>
       <button class="tab" role="tab" data-tab="settings" aria-selected="false">설정</button>
     </nav>
     <div class="topbar-actions">
+      <button class="btn btn-sm" data-action="open-export" type="button" title="CSV / Excel 일괄 추출">데이터 추출</button>
       <button id="theme-toggle" class="icon-btn" type="button" aria-label="다크/라이트 전환" title="다크/라이트 전환">◐</button>
       <button id="logout-btn" class="btn btn-ghost btn-sm" type="button" hidden>로그아웃</button>
     </div>
@@ -52,8 +56,14 @@
     <section id="view-calendar" class="view" role="tabpanel" aria-label="캘린더" hidden>
       <div class="view-head">
         <h1>캘린더</h1>
-        <span id="cal-mode" class="muted small"></span>
+        <div class="btn-row"><button class="btn cal-view" data-view="month" type="button">월간</button><button class="btn cal-view" data-view="week" type="button">주간</button><button class="btn cal-view" data-view="day" type="button">일간</button></div>
+        <div class="btn-row">
+          <button class="btn btn-sm" data-action="open-export-cal" type="button">추출 (CSV/Excel)</button>
+          <button class="btn btn-ghost btn-sm" data-action="refresh-calendar" type="button">새로고침</button>
+        </div>
       </div>
+      <div class="calendar-nav btn-row"><button id="cal-prev" class="btn" type="button">‹</button><button id="cal-today" class="btn" type="button">오늘</button><button id="cal-next" class="btn" type="button">›</button><strong id="cal-mode"></strong></div>
+      <div id="month-summary"></div>
       <div id="cal-history" class="history-bar" hidden></div>
       <form id="cal-filters" class="filter-bar" onsubmit="return false">
         <label>기기
@@ -87,13 +97,30 @@
       </div>
     </section>
 
+    <section id="view-analytics" class="view" role="tabpanel" hidden>
+      <div class="view-head">
+        <h1>통계 / BI &amp; LOG</h1>
+        <div class="btn-row"><button class="btn analytics-tab" data-panel="bi" aria-pressed="true" type="button">BI 매트릭스</button><button class="btn analytics-tab" data-panel="logs" aria-pressed="false" type="button">실시간 서버 LOG</button></div>
+        <div class="btn-row">
+          <button class="btn btn-sm" data-action="open-export-bi" type="button">CSV/Excel 추출</button>
+          <button class="btn btn-ghost btn-sm" data-action="refresh-analytics" type="button">새로고침</button>
+        </div>
+      </div>
+      <div id="analytics-bi"><div class="filter-bar"><div id="metric-period" class="btn-row"><button class="btn" data-days="7">7일</button><button class="btn" data-days="14">14일</button><button class="btn" data-days="30">30일</button><button class="btn" data-days="90">90일</button></div><label>기기 <select id="metric-collector"><option value="">전체</option></select></label><label>에이전트 <select id="metric-agent"><option value="">전체</option></select></label></div><div id="metric-kpis" class="metric-kpis"></div><div class="bi-grid"><section class="panel"><h2>일별 토큰 사용량 추이</h2><div id="metric-trend" class="trend"></div></section><section class="panel"><h2>에이전트별 리소스 및 캐시 효율</h2><div id="metric-agents"></div></section><section class="panel"><h2>인프라별 시간대 가동률</h2><div id="metric-infra" class="scroll-x"></div></section><section class="panel"><h2>프로젝트별 리소스 및 도구 호출</h2><div id="metric-projects" class="scroll-x"></div></section></div></div>
+      <div id="analytics-logs" hidden><div id="log-levels" class="btn-row"></div><div class="filter-bar"><label>이벤트 <select id="log-event"><option value="">전체</option><option>ingest</option><option>http.request</option><option>pairing</option><option>auth</option><option>summarizer</option></select></label><label>검색 <input id="log-q" type="search"></label><button id="log-refresh" class="btn" type="button">새로고침</button><label><input id="log-auto" type="checkbox"> 5초 자동 갱신</label></div><div id="log-table" class="scroll-x"></div></div>
+    </section>
+
     <!-- 일지 -->
     <section id="view-journal" class="view" role="tabpanel" aria-label="일지" hidden>
       <div class="view-head">
-        <h1>일지</h1>
+        <h1>일간 일지</h1><div class="btn-row"><button class="btn journal-calendar-view" data-view="month" type="button">월간</button><button class="btn journal-calendar-view" data-view="week" type="button">주간</button><button class="btn" aria-pressed="true" type="button">일간</button></div>
         <div class="btn-row">
           <button class="btn btn-ghost btn-sm" data-action="journal-copy" type="button">Markdown 복사</button>
           <button class="btn btn-ghost btn-sm" data-action="journal-export" type="button">내보내기(.md)</button>
+          <button class="btn btn-sm" data-action="journal-export-csv" type="button">CSV</button>
+          <button class="btn btn-sm" data-action="journal-export-xlsx" type="button">Excel(.xlsx)</button>
+          <button class="btn btn-sm" data-action="open-export-journal" type="button">기간 일괄 추출</button>
+          <button class="btn btn-ghost btn-sm" data-action="refresh-journal" type="button">새로고침</button>
         </div>
       </div>
       <div id="journal-history" class="history-bar" hidden></div>
@@ -110,7 +137,7 @@
 
     <!-- 페어링·기기 -->
     <section id="view-devices" class="view" role="tabpanel" aria-label="페어링·기기" hidden>
-      <div class="view-head"><h1>페어링·기기</h1></div>
+      <div class="view-head"><h1>기기 · 페어링</h1></div><div id="device-status" class="status-bar"></div>
       <div class="panel">
         <h2>새 기기 페어링</h2>
         <p class="muted">6자리 코드를 발급한 뒤 엣지 기기에서 아래 명령을 실행하세요.</p>
@@ -152,7 +179,7 @@
         <fieldset class="panel">
           <legend>LLM 요약 (선택, OpenAI-compatible)</legend>
           <label class="switch"><input name="llm_enabled" type="checkbox"> <span>LLM 요약 활성화</span></label>
-          <label>Base URL <input name="llm_base_url" type="url" placeholder="https://llm.example.com/v1"></label>
+          <label>Base URL <input name="llm_base_url" type="url"></label>
           <label>API Key
             <input name="llm_api_key" type="password" autocomplete="new-password" placeholder="새 키 입력 시에만 변경">
             <span id="llm-key-hint" class="muted small"></span>
@@ -213,15 +240,69 @@
   </div>
 
   <!-- 블록 상세 모달 -->
-  <div id="block-modal" class="modal" hidden>
-    <div class="modal-backdrop" data-close="block-modal"></div>
-    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="block-title">
+  <div id="block-modal" class="drawer block-drawer" hidden>
+    <div class="drawer-backdrop" data-close="block-modal"></div>
+    <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="block-title">
       <div class="modal-head">
         <h2 id="block-title">작업 블록</h2>
         <button class="icon-btn" data-close="block-modal" type="button" aria-label="닫기">✕</button>
       </div>
       <div id="block-body"></div>
     </div>
+  </div>
+
+  <!-- 데이터 추출 모달 -->
+  <div id="export-modal" class="modal" hidden>
+    <div class="modal-backdrop" data-close="export-modal"></div>
+    <form id="export-form" class="modal-panel export-panel" role="dialog" aria-modal="true" aria-labelledby="export-title" onsubmit="return false">
+      <div class="modal-head">
+        <h2 id="export-title">데이터 일괄 추출 (CSV / Excel)</h2>
+        <button class="icon-btn" data-close="export-modal" type="button" aria-label="닫기">✕</button>
+      </div>
+      <div class="exp-section">
+        <span class="small muted">빠른 기간 선택</span>
+        <div id="exp-presets" class="btn-row">
+          <button class="btn btn-sm exp-preset" data-preset="today" type="button">오늘</button>
+          <button class="btn btn-sm exp-preset" data-preset="7d" type="button">최근 7일</button>
+          <button class="btn btn-sm exp-preset" data-preset="this-month" type="button">이번 달</button>
+          <button class="btn btn-sm exp-preset" data-preset="last-month" type="button">지난 달</button>
+          <button class="btn btn-sm exp-preset" data-preset="30d" type="button">최근 30일</button>
+          <button class="btn btn-sm exp-preset" data-preset="90d" type="button">최근 90일</button>
+        </div>
+      </div>
+      <div class="exp-grid">
+        <label>시작일
+          <input id="exp-from" type="date" required>
+        </label>
+        <label>종료일
+          <input id="exp-to" type="date" required>
+        </label>
+        <label>인프라 (기기)
+          <select id="exp-collector"><option value="">전체</option></select>
+        </label>
+        <label>에이전트
+          <select id="exp-agent"><option value="">전체</option></select>
+        </label>
+        <label>프로젝트
+          <input id="exp-project" type="text" placeholder="프로젝트명 (선택)" autocomplete="off">
+        </label>
+        <label>검색어
+          <input id="exp-q" type="search" placeholder="제목, 요약, 파일… (선택)" autocomplete="off">
+        </label>
+      </div>
+      <div id="exp-range-info" class="exp-meta small muted"></div>
+      <p id="exp-error" class="error small" role="alert" hidden></p>
+      <div class="exp-actions">
+        <button id="exp-btn-xlsx" class="btn btn-primary exp-submit" type="button">
+          <span class="exp-btn-title">Excel (.xlsx) 다운로드</span>
+          <small class="exp-btn-sub">3시트: 작업 블록 / 일별 요약 / 인프라·에이전트 요약</small>
+        </button>
+        <button id="exp-btn-csv" class="btn exp-submit" type="button">
+          <span class="exp-btn-title">CSV 다운로드</span>
+          <small class="exp-btn-sub">Excel 호환 UTF-8 BOM</small>
+        </button>
+      </div>
+    </form>
   </div>
 
   <!-- 로그인 모달 -->

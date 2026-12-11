@@ -94,6 +94,35 @@ func (e *Engine) Compute(ctx context.Context, q Query) (protocol.BlocksResponse,
 	}
 	loc := loadLocation(q.Timezone)
 
+	// Events first: they bound which sessions and collectors are needed.
+	events, err := e.repo.ListEvents(ctx, store.EventFilter{FromTS: q.FromTS, ToTS: q.ToTS, CollectorID: q.CollectorID, Agent: q.Agent})
+	if err != nil {
+		return protocol.BlocksResponse{}, fmt.Errorf("blocks: list events: %w", err)
+	}
+	if len(events) == 0 {
+		return protocol.BlocksResponse{
+			FromTS:        q.FromTS,
+			ToTS:          q.ToTS,
+			IdleGapMin:    q.IdleGapMin,
+			Timezone:      loc.String(),
+			TokensByAgent: map[string]protocol.TokenUsage{},
+			Blocks:        []protocol.WorkBlock{},
+		}, nil
+	}
+	seen := make(map[string]bool)
+	threadIDs := make([]string, 0, 64)
+	for _, ev := range events {
+		if !seen[ev.ThreadID] {
+			seen[ev.ThreadID] = true
+			threadIDs = append(threadIDs, ev.ThreadID)
+		}
+	}
+	// Only the event threads and their parent_ref ancestors influence
+	// BuildBlocks, so this yields output identical to a full ListSessions.
+	sessions, err := e.repo.ListSessionsByThreads(ctx, q.CollectorID, q.Agent, threadIDs)
+	if err != nil {
+		return protocol.BlocksResponse{}, fmt.Errorf("blocks: list sessions: %w", err)
+	}
 	collectors, err := e.repo.ListCollectors(ctx)
 	if err != nil {
 		return protocol.BlocksResponse{}, fmt.Errorf("blocks: list collectors: %w", err)
@@ -101,14 +130,6 @@ func (e *Engine) Compute(ctx context.Context, q Query) (protocol.BlocksResponse,
 	colByID := make(map[string]store.Collector, len(collectors))
 	for _, c := range collectors {
 		colByID[c.ID] = c
-	}
-	sessions, err := e.repo.ListSessions(ctx, store.SessionFilter{CollectorID: q.CollectorID, Agent: q.Agent})
-	if err != nil {
-		return protocol.BlocksResponse{}, fmt.Errorf("blocks: list sessions: %w", err)
-	}
-	events, err := e.repo.ListEvents(ctx, store.EventFilter{FromTS: q.FromTS, ToTS: q.ToTS, CollectorID: q.CollectorID, Agent: q.Agent})
-	if err != nil {
-		return protocol.BlocksResponse{}, fmt.Errorf("blocks: list events: %w", err)
 	}
 
 	blocks := BuildBlocks(sessions, events, q.IdleGapMin, loc)
@@ -119,6 +140,7 @@ func (e *Engine) Compute(ctx context.Context, q Query) (protocol.BlocksResponse,
 				blocks[i].CollectorName = c.Hostname
 			}
 			blocks[i].CollectorColor = c.Color
+			blocks[i].CollectorIP = c.LastIP
 		}
 	}
 	DetectAnomalies(blocks, e.seoul)
@@ -533,7 +555,7 @@ func filterBlocks(blocks []protocol.WorkBlock, project, q string) []protocol.Wor
 
 func matchesQuery(b protocol.WorkBlock, q string) bool {
 	fields := []string{b.Project, b.Title, b.RuleSummary, b.LLMSummary, b.LLMNotes, b.RootThreadID,
-		b.GitBranch, b.CollectorName, b.Agent}
+		b.GitBranch, b.CollectorName, b.CollectorIP, b.Agent}
 	fields = append(fields, b.Snippets...)
 	fields = append(fields, b.FilesTouched...)
 	fields = append(fields, b.Models...)

@@ -24,6 +24,7 @@ type Config struct {
 	AutoApprovePairing bool
 	Version            string
 	Logger             *slog.Logger
+	LogBuffer          *LogBuffer
 }
 
 // Server is the AgentLog HTTP API server.
@@ -79,7 +80,8 @@ func New(cfg Config, repo store.Repository, engine *blocks.Engine, sum *summariz
 	s.loginLimiter = newRateLimiter(10, time.Minute, clock)
 	s.passwordLimiter = newRateLimiter(10, time.Minute, clock)
 	s.pairLimiter = newRateLimiter(20, time.Minute, clock)
-	s.svc = &service{repo: repo, engine: engine, sum: sum, now: clock, autoApprove: cfg.AutoApprovePairing}
+	s.svc = &service{repo: repo, engine: engine, sum: sum, now: clock, autoApprove: cfg.AutoApprovePairing,
+		cache: newResponseCache(responseCacheMax, clock)}
 	s.routes()
 	return s
 }
@@ -100,6 +102,7 @@ func (s *Server) routes() {
 
 	m.HandleFunc("GET /api/v1/collectors", s.requireAdmin(s.handleListCollectors))
 	m.HandleFunc("GET /api/v1/collectors/{id}", s.requireAdmin(s.handleGetCollector))
+	m.HandleFunc("PATCH /api/v1/collectors/{id}", s.requireAdmin(s.handleUpdateCollector))
 	m.HandleFunc("POST /api/v1/collectors/{id}/approve", s.requireAdmin(s.handleApprove))
 	m.HandleFunc("POST /api/v1/collectors/{id}/revoke", s.requireAdmin(s.handleRevoke))
 	m.HandleFunc("POST /api/v1/collectors/{id}/rotate", s.requireAdmin(s.handleRotate))
@@ -108,9 +111,12 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/ingest", s.handleIngest)
 
 	m.HandleFunc("GET /api/v1/activity-days", s.requireAdmin(s.handleActivityDays))
+	m.HandleFunc("GET /api/v1/logs", s.requireAdmin(s.handleLogs))
+	m.HandleFunc("GET /api/v1/metrics", s.requireAdmin(s.handleMetrics))
 	m.HandleFunc("GET /api/v1/dashboard", s.requireAdmin(s.handleDashboard))
 	m.HandleFunc("GET /api/v1/blocks", s.requireAdmin(s.handleBlocks))
 	m.HandleFunc("GET /api/v1/journal", s.requireAdmin(s.handleJournal))
+	m.HandleFunc("GET /api/v1/export", s.requireAdmin(s.handleExport))
 	m.HandleFunc("POST /api/v1/blocks/{block_id}/resummarize", s.requireAdmin(s.handleResummarize))
 
 	m.HandleFunc("GET /api/v1/settings", s.requireAdmin(s.handleGetSettings))
@@ -125,7 +131,8 @@ func (s *Server) routes() {
 		s.web.ServeHTTP(w, r)
 	})
 	s.mux = m
-	s.handler = s.recoverer(s.accessLogger(securityHeaders(m)))
+	// gzip sits inside the access logger so logged bytes are wire bytes.
+	s.handler = s.recoverer(s.accessLogger(gzipMiddleware(securityHeaders(m))))
 }
 
 // Handler returns the root HTTP handler.

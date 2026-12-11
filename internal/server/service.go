@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,6 +45,11 @@ type service struct {
 	sum         *summarizer.Summarizer
 	now         func() time.Time
 	autoApprove bool
+
+	// cache holds read-endpoint responses tagged with dataGen; bumpGen()
+	// after every write invalidates all of them at once.
+	cache   *responseCache
+	dataGen atomic.Uint64
 }
 
 func newToken() (string, error) {
@@ -99,7 +106,7 @@ func (sv *service) createPairCode(ctx context.Context, req protocol.PairCodeRequ
 	return protocol.PairCodeResponse{}, errors.New("could not allocate a unique pairing code")
 }
 
-func (sv *service) registerCollector(ctx context.Context, req protocol.PairRegisterRequest) (protocol.PairRegisterResponse, error) {
+func (sv *service) registerCollector(ctx context.Context, req protocol.PairRegisterRequest, remoteIP string) (protocol.PairRegisterResponse, error) {
 	code := strings.TrimSpace(req.Code)
 	if !pairCodeRe.MatchString(code) {
 		return protocol.PairRegisterResponse{}, toAPIError(store.ErrInvalidCode)
@@ -115,6 +122,7 @@ func (sv *service) registerCollector(ctx context.Context, req protocol.PairRegis
 		Name:             host,
 		Color:            defaultCollectorHx,
 		Hostname:         host,
+		LastIP:           clip(strings.TrimSpace(remoteIP), 64),
 		OS:               clip(req.OS, 64),
 		Arch:             clip(req.Arch, 64),
 		CollectorVersion: clip(req.CollectorVersion, 64),
@@ -126,6 +134,7 @@ func (sv *service) registerCollector(ctx context.Context, req protocol.PairRegis
 	if err := sv.repo.RegisterCollectorWithCode(ctx, code, now, c); err != nil {
 		return protocol.PairRegisterResponse{}, err
 	}
+	sv.bumpGen()
 	c, err = sv.repo.GetCollector(ctx, c.ID)
 	if err != nil {
 		return protocol.PairRegisterResponse{}, err
@@ -216,6 +225,7 @@ func toInfo(c store.Collector, st protocol.ServerSettings, now int64, u todayUsa
 		Name:             c.Name,
 		Color:            c.Color,
 		Hostname:         c.Hostname,
+		LastIP:           c.LastIP,
 		OS:               c.OS,
 		Arch:             c.Arch,
 		CollectorVersion: c.CollectorVersion,
@@ -271,6 +281,22 @@ func (sv *service) getCollector(ctx context.Context, id string) (protocol.Collec
 	return toInfo(c, st, sv.now().Unix(), u), nil
 }
 
+func (sv *service) updateCollector(ctx context.Context, id string, req protocol.CollectorUpdateRequest) (protocol.CollectorInfo, error) {
+	name := clip(strings.TrimSpace(req.Name), 100)
+	color := strings.TrimSpace(req.Color)
+	if name == "" && color == "" {
+		return protocol.CollectorInfo{}, errBadRequest("name or color is required")
+	}
+	if color != "" && !colorRe.MatchString(color) {
+		return protocol.CollectorInfo{}, errBadRequest("color must be #RRGGBB")
+	}
+	if _, err := sv.repo.UpdateCollector(ctx, id, name, color); err != nil {
+		return protocol.CollectorInfo{}, err
+	}
+	sv.bumpGen()
+	return sv.getCollector(ctx, id)
+}
+
 func (sv *service) approveCollector(ctx context.Context, id string, req protocol.PairApproveRequest) (protocol.CollectorInfo, error) {
 	name := clip(strings.TrimSpace(req.Name), 100)
 	color := strings.TrimSpace(req.Color)
@@ -287,6 +313,7 @@ func (sv *service) approveCollector(ctx context.Context, id string, req protocol
 	if _, err := sv.repo.ApproveCollector(ctx, id, name, color); err != nil {
 		return protocol.CollectorInfo{}, err
 	}
+	sv.bumpGen()
 	return sv.getCollector(ctx, id)
 }
 
@@ -302,11 +329,19 @@ func (sv *service) rotateToken(ctx context.Context, id string) (protocol.Collect
 }
 
 func (sv *service) revokeCollector(ctx context.Context, id string) error {
-	return sv.repo.RevokeCollector(ctx, id)
+	if err := sv.repo.RevokeCollector(ctx, id); err != nil {
+		return err
+	}
+	sv.bumpGen()
+	return nil
 }
 
 func (sv *service) deleteCollector(ctx context.Context, id string) error {
-	return sv.repo.DeleteCollector(ctx, id)
+	if err := sv.repo.DeleteCollector(ctx, id); err != nil {
+		return err
+	}
+	sv.bumpGen()
+	return nil
 }
 
 // ---------------------------------------------------------------- ingest
@@ -331,7 +366,7 @@ func (sv *service) authenticateCollector(ctx context.Context, bearer string) (st
 	return c, nil
 }
 
-func (sv *service) ingest(ctx context.Context, c store.Collector, req protocol.IngestRequest) (protocol.IngestResponse, error) {
+func (sv *service) ingest(ctx context.Context, c store.Collector, req protocol.IngestRequest, remoteIP string) (protocol.IngestResponse, error) {
 	if req.Schema != "" && req.Schema != protocol.SchemaVersion {
 		return protocol.IngestResponse{}, errBadRequest(fmt.Sprintf("unsupported schema %q (want %q)", req.Schema, protocol.SchemaVersion))
 	}
@@ -355,6 +390,10 @@ func (sv *service) ingest(ctx context.Context, c store.Collector, req protocol.I
 	if err != nil {
 		return protocol.IngestResponse{}, err
 	}
+	if ip := clip(strings.TrimSpace(remoteIP), 64); ip != "" && ip != c.LastIP {
+		_ = sv.repo.UpdateCollectorIP(ctx, c.ID, ip)
+	}
+	sv.bumpGen()
 	return protocol.IngestResponse{
 		OK:                   true,
 		AcceptedSessions:     r.AcceptedSessions,
@@ -412,6 +451,7 @@ func (sv *service) dashboard(ctx context.Context) (protocol.DashboardSummary, er
 
 type blocksParams struct {
 	From, To, IdleGap, Collector, Agent, Project, Q string
+	SummaryOnly                                     bool
 }
 
 // parseTimeParam accepts epoch seconds, RFC3339 or YYYY-MM-DD (in loc).
@@ -467,18 +507,19 @@ func (sv *service) idleGap(v string, st protocol.ServerSettings) (int, error) {
 	return int(n), nil
 }
 
-func (sv *service) blocks(ctx context.Context, p blocksParams) (protocol.BlocksResponse, error) {
+// blocksQuery validates p and resolves it into an engine query.
+func (sv *service) blocksQuery(ctx context.Context, p blocksParams) (blocks.Query, error) {
 	st, loc, err := sv.settings(ctx)
 	if err != nil {
-		return protocol.BlocksResponse{}, err
+		return blocks.Query{}, err
 	}
 	from, err := parseTimeParam(p.From, loc, false)
 	if err != nil {
-		return protocol.BlocksResponse{}, errBadRequest("from: " + err.Error())
+		return blocks.Query{}, errBadRequest("from: " + err.Error())
 	}
 	to, err := parseTimeParam(p.To, loc, true)
 	if err != nil {
-		return protocol.BlocksResponse{}, errBadRequest("to: " + err.Error())
+		return blocks.Query{}, errBadRequest("to: " + err.Error())
 	}
 	now := sv.now()
 	if to == 0 {
@@ -488,26 +529,109 @@ func (sv *service) blocks(ctx context.Context, p blocksParams) (protocol.BlocksR
 		from = to - 24*3600
 	}
 	if from >= to {
-		return protocol.BlocksResponse{}, errBadRequest("from must be before to")
+		return blocks.Query{}, errBadRequest("from must be before to")
 	}
 	if to-from > maxBlockRangeDays*24*3600 {
-		return protocol.BlocksResponse{}, errBadRequest(fmt.Sprintf("range must not exceed %d days", maxBlockRangeDays))
+		return blocks.Query{}, errBadRequest(fmt.Sprintf("range must not exceed %d days", maxBlockRangeDays))
 	}
 	gap, err := sv.idleGap(p.IdleGap, st)
 	if err != nil {
-		return protocol.BlocksResponse{}, err
+		return blocks.Query{}, err
 	}
-	return sv.engine.Compute(ctx, blocks.Query{
+	return blocks.Query{
 		FromTS: from, ToTS: to, IdleGapMin: gap, Timezone: st.Timezone,
 		CollectorID: strings.TrimSpace(p.Collector), Agent: strings.TrimSpace(p.Agent),
-		Project: p.Project, Q: p.Q,
-	})
+		Project: strings.TrimSpace(p.Project), Q: strings.TrimSpace(p.Q),
+	}, nil
 }
 
-func (sv *service) journal(ctx context.Context, date string, p blocksParams) (protocol.BlocksResponse, error) {
-	_, loc, err := sv.settings(ctx)
+func blocksCacheKey(q blocks.Query) string {
+	return fmt.Sprintf("%d|%d|%d|%q|%q|%q|%q|%q", q.FromTS, q.ToTS, q.IdleGapMin, q.Timezone,
+		q.CollectorID, q.Agent, strings.ToLower(q.Project), strings.ToLower(q.Q))
+}
+
+// computeBlocks runs the engine through the response cache. The returned
+// value is shared with the cache and must not be mutated.
+func (sv *service) computeBlocks(ctx context.Context, q blocks.Query) (protocol.BlocksResponse, error) {
+	v, err := sv.cached("blocks|"+blocksCacheKey(q), sv.blockViewTTL(), func() (any, error) {
+		return sv.engine.Compute(ctx, q)
+	})
 	if err != nil {
 		return protocol.BlocksResponse{}, err
+	}
+	return v.(protocol.BlocksResponse), nil
+}
+
+func (sv *service) blocks(ctx context.Context, p blocksParams) (protocol.BlocksResponse, error) {
+	q, err := sv.blocksQuery(ctx, p)
+	if err != nil {
+		return protocol.BlocksResponse{}, err
+	}
+	return sv.computeBlocks(ctx, q)
+}
+
+// blocksJSON returns the encoded /blocks response, cached as bytes so warm
+// hits skip both the engine and JSON encoding.
+func (sv *service) blocksJSON(ctx context.Context, p blocksParams) (*jsonBody, error) {
+	q, err := sv.blocksQuery(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	key := fmt.Sprintf("blocks.json|%t|%s", p.SummaryOnly, blocksCacheKey(q))
+	v, err := sv.cached(key, sv.blockViewTTL(), func() (any, error) {
+		resp, err := sv.computeBlocks(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		if p.SummaryOnly {
+			resp = summaryOnlyResponse(resp)
+		}
+		return newJSONBody(resp)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*jsonBody), nil
+}
+
+// summaryOnlyResponse returns a copy of resp without the heavy per-block
+// fields that month/calendar grids do not render. resp (possibly shared with
+// the cache) is not modified.
+func summaryOnlyResponse(resp protocol.BlocksResponse) protocol.BlocksResponse {
+	resp.Blocks = stripBlocks(resp.Blocks)
+	if resp.Anomalies != nil {
+		resp.Anomalies = stripBlocks(resp.Anomalies)
+	}
+	return resp
+}
+
+func stripBlocks(in []protocol.WorkBlock) []protocol.WorkBlock {
+	out := make([]protocol.WorkBlock, len(in))
+	for i, b := range in {
+		b.Snippets = nil
+		b.FilesTouched = nil
+		b.RuleSummary = ""
+		b.LLMNotes = ""
+		b.ChildThreadIDs = nil
+		b.Tools = nil
+		out[i] = b
+	}
+	return out
+}
+
+func marshalJSON(v any) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil // match json.Encoder output
+}
+
+// journalParams pins p to the local calendar day named by date (today when empty).
+func (sv *service) journalParams(ctx context.Context, date string, p blocksParams) (blocksParams, error) {
+	_, loc, err := sv.settings(ctx)
+	if err != nil {
+		return p, err
 	}
 	var day time.Time
 	if strings.TrimSpace(date) == "" {
@@ -516,12 +640,108 @@ func (sv *service) journal(ctx context.Context, date string, p blocksParams) (pr
 	} else {
 		day, err = time.ParseInLocation("2006-01-02", strings.TrimSpace(date), loc)
 		if err != nil {
-			return protocol.BlocksResponse{}, errBadRequest("date must be YYYY-MM-DD")
+			return p, errBadRequest("date must be YYYY-MM-DD")
 		}
 	}
 	p.From = fmt.Sprint(day.Unix())
 	p.To = fmt.Sprint(day.AddDate(0, 0, 1).Unix())
+	return p, nil
+}
+
+func (sv *service) journal(ctx context.Context, date string, p blocksParams) (protocol.BlocksResponse, error) {
+	p, err := sv.journalParams(ctx, date, p)
+	if err != nil {
+		return protocol.BlocksResponse{}, err
+	}
 	return sv.blocks(ctx, p)
+}
+
+func (sv *service) journalJSON(ctx context.Context, date string, p blocksParams) (*jsonBody, error) {
+	p, err := sv.journalParams(ctx, date, p)
+	if err != nil {
+		return nil, err
+	}
+	return sv.blocksJSON(ctx, p)
+}
+
+// dashboardJSON caches the dashboard briefly: collector status is relative to
+// the wall clock, so a short TTL keeps heartbeat states accurate.
+func (sv *service) dashboardJSON(ctx context.Context) (*jsonBody, error) {
+	v, err := sv.cached("dashboard", cacheTTLDash, func() (any, error) {
+		d, err := sv.dashboard(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return newJSONBody(d)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*jsonBody), nil
+}
+
+// metricsJSON caches /metrics responses. Ranges anchored to "now" (explicit
+// range without an end) are not cacheable and bypass the cache.
+func (sv *service) metricsJSON(ctx context.Context, p blocksParams, days string) (*jsonBody, error) {
+	compute := func() (any, error) {
+		m, err := sv.metrics(ctx, p, days)
+		if err != nil {
+			return nil, err
+		}
+		return newJSONBody(m)
+	}
+	explicit := strings.TrimSpace(p.From) != "" || strings.TrimSpace(p.To) != ""
+	if explicit && strings.TrimSpace(p.To) == "" {
+		v, err := compute()
+		if err != nil {
+			return nil, err
+		}
+		return v.(*jsonBody), nil
+	}
+	st, loc, err := sv.settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	today := sv.now().In(loc).Format("2006-01-02")
+	key := fmt.Sprintf("metrics|%s|%q|%q|%q|%q|%q|%q|%q", today, st.Timezone,
+		strings.TrimSpace(p.From), strings.TrimSpace(p.To), strings.TrimSpace(p.IdleGap),
+		strings.TrimSpace(p.Collector), strings.TrimSpace(p.Agent), strings.TrimSpace(days))
+	v, err := sv.cached(key, sv.blockViewTTL(), compute)
+	if err != nil {
+		return nil, err
+	}
+	return v.(*jsonBody), nil
+}
+
+// activityDays aggregates per-day activity for the trailing months calendar
+// months (including the current one) in the configured timezone.
+func (sv *service) activityDays(ctx context.Context, months int) (protocol.ActivityDaysResponse, error) {
+	if months < 1 || months > 24 {
+		return protocol.ActivityDaysResponse{}, errBadRequest("months must be between 1 and 24")
+	}
+	st, loc, err := sv.settings(ctx)
+	if err != nil {
+		return protocol.ActivityDaysResponse{}, err
+	}
+	now := sv.now().In(loc)
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
+	start := monthStart.AddDate(0, 1-months, 0).Unix()
+	end := monthStart.AddDate(0, 1, 0).Unix()
+	key := fmt.Sprintf("activity|%d|%q|%d|%d", months, st.Timezone, start, end)
+	v, err := sv.cached(key, cacheTTLRead, func() (any, error) {
+		first, last, days, err := sv.repo.ActivityDays(ctx, start, end, loc)
+		if err != nil {
+			return nil, err
+		}
+		if days == nil {
+			days = []protocol.ActivityDay{}
+		}
+		return protocol.ActivityDaysResponse{Timezone: st.Timezone, FirstTS: first, LastTS: last, Days: days}, nil
+	})
+	if err != nil {
+		return protocol.ActivityDaysResponse{}, err
+	}
+	return v.(protocol.ActivityDaysResponse), nil
 }
 
 type resummarizeResult struct {
@@ -555,6 +775,8 @@ func (sv *service) resummarize(ctx context.Context, blockID, idleGap string) (re
 		return resummarizeResult{}, err
 	}
 	res, err := sv.sum.SummarizeBlock(ctx, b)
+	// SummarizeBlock persists a status (ok or failed) even on error.
+	sv.bumpGen()
 	if errors.Is(err, summarizer.ErrDisabled) {
 		return resummarizeResult{}, errLLMDisabled
 	}
@@ -636,5 +858,6 @@ func (sv *service) putSettings(ctx context.Context, in protocol.ServerSettings) 
 	if err := sv.repo.SaveSettings(ctx, in); err != nil {
 		return protocol.ServerSettings{}, err
 	}
+	sv.bumpGen()
 	return redactSettings(in), nil
 }

@@ -1,8 +1,7 @@
 // Package web serves the embedded AgentLog single-page Web UI.
 //
 // The UI is a dependency-free vanilla JS app (index.html, app.css, app.js)
-// embedded into the server binary. FullCalendar is loaded from a CDN at
-// runtime; when offline, the UI falls back to a built-in weekly timeline list.
+// embedded into the server binary. Calendar rendering requires no CDN.
 package web
 
 import (

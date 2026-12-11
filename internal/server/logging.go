@@ -55,6 +55,8 @@ func (s *Server) accessLogger(next http.Handler) http.Handler {
 
 		level := slog.LevelInfo
 		switch {
+		case r.Method == http.MethodGet && path == "/api/v1/logs":
+			level = slog.LevelDebug
 		case status >= 500:
 			level = slog.LevelError
 		case status >= 400:

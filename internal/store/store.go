@@ -30,6 +30,7 @@ type Collector struct {
 	Name             string
 	Color            string
 	Hostname         string
+	LastIP           string
 	OS               string
 	Arch             string
 	CollectorVersion string
@@ -110,6 +111,8 @@ type Repository interface {
 	GetCollectorByTokenHash(ctx context.Context, tokenHash string) (Collector, error)
 	ListCollectors(ctx context.Context) ([]Collector, error)
 	ApproveCollector(ctx context.Context, id, name, color string) (Collector, error)
+	UpdateCollector(ctx context.Context, id, name, color string) (Collector, error)
+	UpdateCollectorIP(ctx context.Context, id, ip string) error
 	RevokeCollector(ctx context.Context, id string) error
 	RotateCollectorToken(ctx context.Context, id, newTokenHash string) error
 	DeleteCollector(ctx context.Context, id string) error
@@ -129,6 +132,11 @@ type Repository interface {
 
 	// Queries
 	ListSessions(ctx context.Context, f SessionFilter) ([]protocol.SessionMeta, error)
+	// ListSessionsByThreads returns the sessions whose thread_id is in
+	// threadIDs (optionally narrowed by collectorID/agent) plus every ancestor
+	// reachable through parent_ref, so parent roll-up over the result is
+	// identical to roll-up over the full ListSessions output.
+	ListSessionsByThreads(ctx context.Context, collectorID, agent string, threadIDs []string) ([]protocol.SessionMeta, error)
 	ListEvents(ctx context.Context, f EventFilter) ([]protocol.UsageEvent, error)
 	TokenTotals(ctx context.Context, f EventFilter) ([]TokenTotal, error)
 	ActivityDays(ctx context.Context, from, to int64, loc *time.Location) (int64, int64, []protocol.ActivityDay, error)

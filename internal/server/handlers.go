@@ -4,10 +4,9 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
-	"time"
+	"strings"
 
 	"github.com/Cybecho/agentlog/scripts"
-	"strings"
 
 	"github.com/Cybecho/agentlog/pkg/protocol"
 )
@@ -127,13 +126,14 @@ func (s *Server) handlePairRegister(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	resp, err := s.svc.registerCollector(r.Context(), req)
+	remoteIP := collectorRemoteIP(r)
+	resp, err := s.svc.registerCollector(r.Context(), req, remoteIP)
 	if err != nil {
-		s.log.Warn("pairing.register_failed", "hostname", req.Hostname, "remote_ip", clientIP(r), "err", err)
+		s.log.Warn("pairing.register_failed", "hostname", req.Hostname, "remote_ip", remoteIP, "err", err)
 		s.writeError(w, r, err)
 		return
 	}
-	s.log.Info("pairing.registered", "collector_id", resp.CollectorID, "hostname", req.Hostname, "os", req.OS, "arch", req.Arch, "approved", resp.Approved, "remote_ip", clientIP(r))
+	s.log.Info("pairing.registered", "collector_id", resp.CollectorID, "hostname", req.Hostname, "os", req.OS, "arch", req.Arch, "approved", resp.Approved, "remote_ip", remoteIP)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -152,6 +152,21 @@ func (s *Server) handleGetCollector(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleUpdateCollector(w http.ResponseWriter, r *http.Request) {
+	var req protocol.CollectorUpdateRequest
+	if err := decodeJSON(w, r, &req, smallBody, false); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	info, err := s.svc.updateCollector(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.log.Info("collector.updated", "collector_id", info.ID, "name", info.Name, "color", info.Color)
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -222,7 +237,8 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	resp, err := s.svc.ingest(r.Context(), c, req)
+	remoteIP := collectorRemoteIP(r)
+	resp, err := s.svc.ingest(r.Context(), c, req, remoteIP)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -230,6 +246,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	attrs := []any{
 		"collector_id", c.ID,
 		"collector_name", c.Name,
+		"remote_ip", remoteIP,
 		"sessions_accepted", resp.AcceptedSessions,
 		"sessions_stale", resp.IgnoredStaleSessions,
 		"events_accepted", resp.AcceptedEvents,
@@ -243,12 +260,20 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	d, err := s.svc.dashboard(r.Context())
+	b, err := s.svc.dashboardJSON(r.Context())
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, d)
+	writeJSONBody(w, r, http.StatusOK, b)
+}
+
+func boolParam(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 func paramsFrom(r *http.Request) blocksParams {
@@ -256,25 +281,26 @@ func paramsFrom(r *http.Request) blocksParams {
 	return blocksParams{
 		From: q.Get("from"), To: q.Get("to"), IdleGap: q.Get("idle_gap"),
 		Collector: q.Get("collector"), Agent: q.Get("agent"), Project: q.Get("project"), Q: q.Get("q"),
+		SummaryOnly: boolParam(q.Get("summary_only")),
 	}
 }
 
 func (s *Server) handleBlocks(w http.ResponseWriter, r *http.Request) {
-	resp, err := s.svc.blocks(r.Context(), paramsFrom(r))
+	b, err := s.svc.blocksJSON(r.Context(), paramsFrom(r))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSONBody(w, r, http.StatusOK, b)
 }
 
 func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
-	resp, err := s.svc.journal(r.Context(), r.URL.Query().Get("date"), paramsFrom(r))
+	b, err := s.svc.journalJSON(r.Context(), r.URL.Query().Get("date"), paramsFrom(r))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSONBody(w, r, http.StatusOK, b)
 }
 
 func (s *Server) handleResummarize(w http.ResponseWriter, r *http.Request) {
@@ -358,18 +384,24 @@ func (s *Server) handleActivityDays(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	st, loc, err := s.svc.settings(r.Context())
+	resp, err := s.svc.activityDays(r.Context(), months)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	now := s.now().In(loc)
-	start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc).AddDate(0, 1-months, 0)
-	end := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc).AddDate(0, 1, 0)
-	first, last, days, err := s.repo.ActivityDays(r.Context(), start.Unix(), end.Unix(), loc)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	writeJSON(w, http.StatusOK, s.cfg.LogBuffer.Query(q.Get("level"), q.Get("event"), q.Get("q"), limit))
+}
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	b, err := s.svc.metricsJSON(r.Context(), paramsFrom(r), r.URL.Query().Get("days"))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, protocol.ActivityDaysResponse{Timezone: st.Timezone, FirstTS: first, LastTS: last, Days: days})
+	writeJSONBody(w, r, http.StatusOK, b)
 }

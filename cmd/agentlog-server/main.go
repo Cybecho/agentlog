@@ -57,8 +57,13 @@ type appConfig struct {
 
 func (c appConfig) dbPath() string { return filepath.Join(c.DataDir, dbFileName) }
 
-func (c appConfig) serverConfig(log *slog.Logger) server.Config {
+func (c appConfig) serverConfig(log *slog.Logger, buffers ...*server.LogBuffer) server.Config {
+	var buf *server.LogBuffer
+	if len(buffers) > 0 {
+		buf = buffers[0]
+	}
 	return server.Config{
+		LogBuffer:          buf,
 		ListenAddr:         c.ListenAddr,
 		AuthMode:           c.AuthMode,
 		AdminPassword:      c.AdminPassword,
@@ -115,20 +120,25 @@ func parseLogLevel(v string) (slog.Level, error) {
 	}
 }
 
-func newLogger(w io.Writer, format, level string) (*slog.Logger, error) {
+func newLogger(w io.Writer, format, level string, buffers ...*server.LogBuffer) (*slog.Logger, error) {
 	lvl, err := parseLogLevel(level)
 	if err != nil {
 		return nil, err
 	}
 	opts := &slog.HandlerOptions{Level: lvl}
+	var handler slog.Handler
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "", "text":
-		return slog.New(slog.NewTextHandler(w, opts)), nil
+		handler = slog.NewTextHandler(w, opts)
 	case "json":
-		return slog.New(slog.NewJSONHandler(w, opts)), nil
+		handler = slog.NewJSONHandler(w, opts)
 	default:
 		return nil, fmt.Errorf("invalid AGENTLOG_LOG_FORMAT %q (want text or json)", format)
 	}
+	if len(buffers) > 0 {
+		handler = server.NewTeeHandler(handler, buffers[0])
+	}
+	return slog.New(handler), nil
 }
 
 func loadConfig(getenv func(string) string) (appConfig, error) {
@@ -252,7 +262,7 @@ func runResetPassword(ctx context.Context, cfg appConfig, stdout io.Writer) erro
 
 // serve wires store -> engine -> summarizer -> web -> server and runs until
 // ctx is cancelled.
-func serve(ctx context.Context, cfg appConfig, log *slog.Logger) error {
+func serve(ctx context.Context, cfg appConfig, log *slog.Logger, buffers ...*server.LogBuffer) error {
 	if cfg.AuthMode == server.AuthPassword && cfg.AdminPassword == "" {
 		log.Warn("AGENTLOG_ADMIN_PASSWORD is empty: admin login is disabled until it is set")
 	}
@@ -268,7 +278,7 @@ func serve(ctx context.Context, cfg appConfig, log *slog.Logger) error {
 	engine := blocks.NewEngine(repo)
 	sum := summarizer.New(repo, engine, summarizer.WithLogger(log))
 	webHandler := web.NewHandler()
-	srv := server.New(cfg.serverConfig(log), repo, engine, sum, webHandler)
+	srv := server.New(cfg.serverConfig(log, buffers...), repo, engine, sum, webHandler)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -322,7 +332,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
 	}
-	log, err := newLogger(stderr, cfg.LogFormat, cfg.LogLevel)
+	logBuf := server.NewLogBuffer(1000)
+	log, err := newLogger(stderr, cfg.LogFormat, cfg.LogLevel, logBuf)
 	if err != nil {
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
@@ -343,7 +354,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		}
 		return 0
 	}
-	if err := serve(ctx, cfg, log); err != nil {
+	if err := serve(ctx, cfg, log, logBuf); err != nil {
 		log.Error("fatal", "err", err)
 		return 1
 	}
