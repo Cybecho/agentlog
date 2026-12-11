@@ -37,8 +37,7 @@ try {
   if ($Code) {
     $pairArgs = @('pair', $Server, $Code); if ($AllowInsecure) { $pairArgs += '--allow-insecure' }
     & $bin @pairArgs; if ($LASTEXITCODE -ne 0) { throw 'Pairing failed.' }
-    & $bin doctor; if ($LASTEXITCODE -ne 0) { throw 'Doctor failed.' }
-    if (-not $NoBackfill) { & $bin scan --once --full; if ($LASTEXITCODE -ne 0) { throw 'Backfill failed.' } }
+    if (-not $NoBackfill) { & $bin scan --once --full; if ($LASTEXITCODE -ne 0) { throw 'Backfill failed.' } } else { & $bin doctor; if ($LASTEXITCODE -ne 0) { throw 'Doctor failed.' } }
     if (-not $NoTimer) {
       $action = New-ScheduledTaskAction -Execute $bin -Argument 'scan --once'
       $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)

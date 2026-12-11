@@ -38,11 +38,35 @@ mkdir -p "$install_dir"
 install_dir=$(cd "$install_dir" && pwd -P)
 install -m 755 "$tmp/agentlog" "$install_dir/agentlog"
 bin="$install_dir/agentlog"
+if [ "$os" = darwin ] && command -v codesign >/dev/null 2>&1; then
+  codesign -s - --force "$bin" >/dev/null 2>&1 || :
+fi
 case :$PATH: in *:"$install_dir":*) :;; *) echo "Add $install_dir to your PATH.";; esac
 if [ -n "$code" ]; then
-  if [ "$insecure" -eq 1 ]; then "$bin" pair "$server" "$code" --allow-insecure; else "$bin" pair "$server" "$code"; fi
-  "$bin" doctor
-  if [ "$backfill" -eq 1 ]; then "$bin" scan --once --full; fi
+  pair_rc=0
+  if [ "$insecure" -eq 1 ]; then
+    "$bin" pair "$server" "$code" --allow-insecure 2>"$tmp/pair.err" || pair_rc=$?
+  else
+    "$bin" pair "$server" "$code" 2>"$tmp/pair.err" || pair_rc=$?
+  fi
+  if [ "$pair_rc" -ne 0 ]; then
+    cat "$tmp/pair.err" >&2
+    if [ "$os" = darwin ] && grep -qi "no route to host" "$tmp/pair.err"; then
+      cat >&2 <<'MAC_HINT'
+
+macOS blocked LAN access ("no route to host") due to Local Network Privacy:
+  1. Open System Settings -> Privacy & Security -> Local Network and enable your terminal app.
+  2. Run from a local macOS terminal (not a remote SSH session), or connect via Tailscale/HTTPS domain.
+  3. Issue a fresh 6-digit pairing code in the Web UI and retry.
+MAC_HINT
+    fi
+    exit "$pair_rc"
+  fi
+  if [ "$backfill" -eq 1 ]; then
+    "$bin" scan --once --full
+  else
+    "$bin" doctor
+  fi
   if [ "$timer" -eq 1 ]; then
     if [ "$os" = linux ]; then
       if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then

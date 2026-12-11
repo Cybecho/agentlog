@@ -113,12 +113,19 @@ func (s *Scanner) Collect(ctx context.Context, useCheckpoints bool, options ...S
 		}
 		var res adapters.ScanResult
 		var err error
+		aStart := time.Now()
+		if opt.Progress != nil {
+			fmt.Fprintf(opt.Progress, "scanning %s...\n", a.Name())
+		}
 		if h, ok := a.(interface {
 			ScanBackfill(context.Context, int64) (adapters.ScanResult, error)
 		}); ok && (opt.Full || opt.SinceTS > 0) {
 			res, err = h.ScanBackfill(ctx, since)
 		} else {
 			res, err = a.Scan(ctx, since)
+		}
+		if opt.Progress != nil {
+			fmt.Fprintf(opt.Progress, "scanned %s: sessions=%d events=%d (%s)\n", a.Name(), len(res.Sessions), len(res.Events), time.Since(aStart).Round(time.Millisecond))
 		}
 		h := res.Health
 		if err != nil {

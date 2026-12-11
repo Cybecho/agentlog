@@ -219,18 +219,61 @@ func (a *Hermes) scanDB(ctx context.Context, dbPath string, sinceTS int64, backf
 	rows.Close()
 	h.SessionCount += len(sessions)
 
+	// Pre-aggregate message counts and latest timestamps in one covering-index pass
+	// over idx_messages_session(session_id, timestamp), avoiding per-session table scans.
+	type msgStat struct {
+		count  int64
+		lastTS float64
+	}
+	msgStats := map[string]msgStat{}
+	if mcols["session_id"] && mcols["timestamp"] {
+		if mrows, err := db.QueryContext(ctx, `SELECT session_id, COUNT(*), COALESCE(MAX(timestamp), 0) FROM messages GROUP BY session_id`); err == nil {
+			for mrows.Next() {
+				var sid string
+				var cnt int64
+				var last float64
+				if mrows.Scan(&sid, &cnt, &last) == nil {
+					msgStats[sid] = msgStat{count: cnt, lastTS: last}
+				}
+			}
+			mrows.Close()
+		}
+	}
+
+	// Pre-load latest model per session in one pass to avoid N+1 queries.
+	latestModels := map[string]string{}
+	if ucols["session_id"] && ucols["model"] {
+		order := "rowid"
+		if ucols["last_seen"] {
+			order = "last_seen"
+		}
+		if urows, err := db.QueryContext(ctx, `SELECT session_id, model FROM session_model_usage ORDER BY `+order+` DESC`); err == nil {
+			for urows.Next() {
+				var sid string
+				var m sql.NullString
+				if urows.Scan(&sid, &m) == nil && m.String != "" {
+					if _, exists := latestModels[sid]; !exists {
+						latestModels[sid] = m.String
+					}
+				}
+			}
+			urows.Close()
+		}
+	}
+
 	for _, s := range sessions {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := a.sessionEvidence(ctx, db, dbPath, s, mcols, ucols, sinceTS, backfill, res, modes); err != nil {
+		st := msgStats[s.id]
+		if err := a.sessionEvidence(ctx, db, dbPath, s, st.count, st.lastTS, latestModels[s.id], mcols, sinceTS, backfill, res, modes); err != nil {
 			h.fail(errorf("hermes session %s: %v", s.id, err))
 		}
 	}
 	return nil
 }
 
-func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string, s hermesSession, mcols, ucols map[string]bool, sinceTS int64, backfill bool, res *ScanResult, modes map[string]bool) error {
+func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string, s hermesSession, msgCount int64, lastMsgTS float64, preloadedModel string, mcols map[string]bool, sinceTS int64, backfill bool, res *ScanResult, modes map[string]bool) error {
 	acc := newAccumulator(protocol.AgentHermes, ParserHermes)
 	acc.threadID = s.id
 	acc.parentRef = s.parent
@@ -242,20 +285,7 @@ func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string,
 	}
 	acc.touch(epochFromFloat(s.started))
 	acc.touch(s.activity())
-
-	var (
-		msgCount, perMsgCount int64
-		lastMsgTS             float64
-	)
-	if mcols["session_id"] && mcols["timestamp"] {
-		tcExpr := "0"
-		if mcols["token_count"] {
-			tcExpr = "COUNT(token_count)"
-		}
-		row := db.QueryRowContext(ctx, `SELECT COUNT(*), `+tcExpr+`, COALESCE(MAX(timestamp), 0) FROM messages WHERE session_id = ?`, s.id)
-		if err := row.Scan(&msgCount, &perMsgCount, &lastMsgTS); err != nil {
-			return err
-		}
+	if lastMsgTS > 0 {
 		acc.touch(epochFromFloat(lastMsgTS))
 	}
 	activity := acc.last
@@ -270,23 +300,21 @@ func (a *Hermes) sessionEvidence(ctx context.Context, db *sql.DB, dbPath string,
 		return nil
 	}
 
-	model := s.model
-	if ucols["session_id"] && ucols["model"] {
-		order := "rowid"
-		if ucols["last_seen"] {
-			order = "last_seen"
-		}
-		var m sql.NullString
-		if err := db.QueryRowContext(ctx, `SELECT model FROM session_model_usage WHERE session_id = ? ORDER BY `+order+` DESC LIMIT 1`, s.id).Scan(&m); err == nil && m.String != "" {
-			model = m.String
-		}
-	}
+	model := firstNonEmpty(preloadedModel, s.model)
 
-	if mcols["session_id"] {
+	if mcols["session_id"] && msgCount > 0 {
 		a.messageEvidence(ctx, db, s.id, mcols, acc)
 	}
 
-	perMessage := perMsgCount > 0 && s.totals.Total() == 0
+	// Only probe per-message token_count when session totals are zero; avoids
+	// scanning large message pages for cumulative sessions (99%+ of Hermes DBs).
+	perMessage := false
+	if s.totals.Total() == 0 && msgCount > 0 && mcols["session_id"] && mcols["token_count"] {
+		var hasTC int
+		if err := db.QueryRowContext(ctx, `SELECT 1 FROM messages WHERE session_id = ? AND token_count IS NOT NULL AND token_count > 0 LIMIT 1`, s.id).Scan(&hasTC); err == nil && hasTC == 1 {
+			perMessage = true
+		}
+	}
 	if perMessage {
 		modes["per-message"] = true
 		a.perMessageEvents(ctx, db, s.id, model, sinceTS, res)
@@ -404,13 +432,13 @@ var hermesWriteTools = map[string]bool{"write_file": true, "edit_file": true, "p
 func (a *Hermes) messageEvidence(ctx context.Context, db *sql.DB, sid string, mcols map[string]bool, acc *accumulator) {
 	if mcols["role"] && mcols["content"] {
 		var first, last sql.NullString
-		_ = db.QueryRowContext(ctx, `SELECT content FROM messages WHERE session_id = ? AND role = 'user' AND content IS NOT NULL AND content <> '' ORDER BY id ASC LIMIT 1`, sid).Scan(&first)
-		_ = db.QueryRowContext(ctx, `SELECT content FROM messages WHERE session_id = ? AND role = 'assistant' AND content IS NOT NULL AND content <> '' ORDER BY id DESC LIMIT 1`, sid).Scan(&last)
+		_ = db.QueryRowContext(ctx, `SELECT SUBSTR(content, 1, 2000) FROM messages WHERE session_id = ? AND role = 'user' AND content IS NOT NULL AND content <> '' ORDER BY id ASC LIMIT 1`, sid).Scan(&first)
+		_ = db.QueryRowContext(ctx, `SELECT SUBSTR(content, -2000) FROM messages WHERE session_id = ? AND role = 'assistant' AND content IS NOT NULL AND content <> '' ORDER BY id DESC LIMIT 1`, sid).Scan(&last)
 		acc.firstReq = hermesText(first.String)
 		acc.lastReply = hermesText(last.String)
 	}
 	if mcols["role"] && mcols["tool_name"] {
-		if rows, err := db.QueryContext(ctx, `SELECT tool_name, COUNT(*) FROM messages WHERE session_id = ? AND role = 'tool' AND tool_name IS NOT NULL GROUP BY tool_name`, sid); err == nil {
+		if rows, err := db.QueryContext(ctx, `SELECT tool_name, COUNT(*) FROM (SELECT tool_name FROM messages WHERE session_id = ? AND role = 'tool' AND tool_name IS NOT NULL ORDER BY id DESC LIMIT 100) GROUP BY tool_name`, sid); err == nil {
 			for rows.Next() {
 				var name string
 				var n int
@@ -423,7 +451,13 @@ func (a *Hermes) messageEvidence(ctx context.Context, db *sql.DB, sid string, mc
 	}
 	callTools := map[string]int{}
 	if mcols["tool_calls"] {
-		if rows, err := db.QueryContext(ctx, `SELECT tool_calls FROM messages WHERE session_id = ? AND tool_calls IS NOT NULL AND tool_calls <> '' ORDER BY id DESC LIMIT 500`, sid); err == nil {
+		// Include role = 'assistant' when available so SQLite hits the partial index
+		// idx_messages_assistant_calls_by_session instead of scanning tool-output pages.
+		q := `SELECT tool_calls FROM messages WHERE session_id = ? AND tool_calls IS NOT NULL AND tool_calls <> '' ORDER BY id DESC LIMIT 50`
+		if mcols["role"] {
+			q = `SELECT tool_calls FROM messages WHERE session_id = ? AND role = 'assistant' AND tool_calls IS NOT NULL AND tool_calls <> '' ORDER BY id DESC LIMIT 50`
+		}
+		if rows, err := db.QueryContext(ctx, q, sid); err == nil {
 			for rows.Next() {
 				var raw string
 				if rows.Scan(&raw) != nil {
@@ -461,7 +495,6 @@ func (a *Hermes) messageEvidence(ctx context.Context, db *sql.DB, sid string, mc
 		}
 	}
 	if len(acc.tools) == 0 {
-		// No role='tool' rows: fall back to assistant tool_calls.
 		for k, v := range callTools {
 			acc.tools[k] += v
 		}
