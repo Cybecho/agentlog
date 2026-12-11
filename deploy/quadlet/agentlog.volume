@@ -1,0 +1,10 @@
+# Named volume for AgentLog's SQLite database (/data in the container).
+[Unit]
+Description=AgentLog data volume
+
+[Volume]
+VolumeName=agentlog-data
+Label=app=agentlog
+# Distroless "nonroot" uid/gid so the server can write the database.
+User=65532
+Group=65532

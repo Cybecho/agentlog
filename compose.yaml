@@ -1,0 +1,41 @@
+# AgentLog — Compose Specification file.
+# Compatible with Docker Compose v2, Podman Compose, and Portainer stacks.
+#
+#   cp .env.example .env   # then edit secrets
+#   docker compose up -d   # or: podman compose up -d
+#
+# By default the published GHCR image is used. To build locally instead:
+#   docker compose up -d --build
+
+name: agentlog
+
+services:
+  agentlog:
+    image: ${AGENTLOG_IMAGE:-ghcr.io/cybecho/agentlog-server:latest}
+    build:
+      context: .
+      dockerfile: Containerfile
+    container_name: agentlog
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AGENTLOG_LISTEN_ADDR: ":8080"
+      AGENTLOG_DATA_DIR: /data
+    ports:
+      - "${AGENTLOG_PUBLISH_PORT:-8080}:8080"
+    volumes:
+      # Rootless Podman: add ":Z" on SELinux hosts, or use a named volume.
+      - ./data:/data
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "/agentlog-server", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

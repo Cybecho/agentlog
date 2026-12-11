@@ -1,0 +1,133 @@
+# AgentLog
+
+> 여러 기기에서 돌아가는 AI 코딩 에이전트(Claude Code, Codex, Hermes, Antigravity, Pi/OMP)의 작업을
+> 한 곳에 모아 **기기 상태 대시보드 · 주간 캘린더 · 작업일지**로 보여 주는 셀프호스팅 도구입니다.
+
+**English summary** — AgentLog is a self-hosted, infrastructure-neutral work journal for AI coding agents
+running on many machines. A tiny edge CLI (`agentlog`) scans local agent session logs, extracts only
+sanitized metadata (tokens, tools, touched files — never full transcripts), and ships them to a central
+Go server (`agentlog-server`, single static binary + SQLite + embedded Web UI). The Web UI shows device
+health, a weekly calendar of work blocks per agent, and a daily journal with optional LLM summaries
+via any OpenAI-compatible endpoint. Runs anywhere OCI containers run: Docker, Podman, Quadlet, Portainer.
+
+---
+
+## 아키텍처
+
+```
+ ┌───────── edge (각 기기) ─────────┐            ┌──────────── central ────────────┐
+ │ ~/.claude  ~/.codex  hermes ...  │            │ agentlog-server (Go, static)    │
+ │        │  scan (5분 timer)        │  HTTPS     │  ├─ /api/v1/ingest  (Bearer)    │
+ │        ▼                         │  Bearer    │  ├─ 블록 롤업 · 이상 탐지         │
+ │ agentlog ─ outbox(SQLite) ───────┼──────────► │  ├─ LLM 요약 (선택, OpenAI 호환)  │
+ │   heartbeat / runtime health     │            │  ├─ SQLite (/data)              │
+ └──────────────────────────────────┘            │  └─ Web UI (embed)              │
+                                                  └─────────────────────────────────┘
+```
+
+- **엣지**: 런타임별 어댑터가 세션 메타데이터와 사용량 이벤트를 정규화(`pkg/protocol`), 로컬 outbox에 쌓았다가 ACK 받으면 비웁니다. 네트워크가 끊겨도 나중에 백필됩니다.
+- **중앙**: 부모·자식 스레드를 하나의 작업 블록으로 롤업하고(idle gap 기준), 결정적 블록 ID로 중복 없이 갱신합니다.
+- **Web UI**: 대시보드 · 캘린더(FullCalendar, 오프라인 시 내장 타임라인) · 일지(Markdown 내보내기) · 페어링·기기 · 설정.
+
+## 지원 런타임
+
+| 런타임 | 에이전트 ID | 수집 내용 | 비고 |
+| --- | --- | --- | --- |
+| Claude Code | `claude` | 세션·서브에이전트, 토큰(캐시 포함), 도구, 변경 파일 | 자식 스레드 롤업 |
+| OpenAI Codex CLI | `codex` | 세션, 토큰(reasoning 포함), 도구 | |
+| Hermes | `hermes` | 세션, 누계 토큰, 게이트웨이 태그 | 누계 모드 |
+| Antigravity | `antigravity` | 세션, 토큰, 도구 | |
+| Pi / OMP | `pi`, `omp` | 세션, 토큰, 도구 | OMP는 Pi 계열 런타임 |
+
+원문 대화는 보내지 않습니다. 첫 요청 · 마지막 응답 꼬리 같은 짧은 근거만 정제(secret 마스킹)되어 전송됩니다.
+
+## 빠른 시작
+
+### Podman / Docker
+
+```sh
+git clone https://github.com/Cybecho/agentlog && cd agentlog
+cp .env.example .env            # AGENTLOG_ADMIN_PASSWORD 변경!
+mkdir -p data && sudo chown 65532:65532 data   # distroless nonroot uid
+docker compose up -d            # 또는: podman compose up -d
+# → http://localhost:8080
+```
+
+직접 빌드: `make container-build` (Podman 있으면 Podman, 없으면 Docker 사용).
+단일 컨테이너:
+
+```sh
+podman run -d --name agentlog -p 8080:8080 \
+  --env-file .env -v agentlog-data:/data \
+  ghcr.io/cybecho/agentlog-server:latest
+```
+
+### Podman Quadlet (systemd)
+
+`deploy/quadlet/`의 `agentlog.container`, `agentlog.volume`을 `/etc/containers/systemd/`에 복사 후
+`systemctl daemon-reload && systemctl start agentlog`. Proxmox LXC, 로컬 레지스트리, 자동 업데이트,
+SQLite 백업 타이머는 [deploy/quadlet/README.md](deploy/quadlet/README.md)를 참고하세요.
+
+### 소스에서
+
+```sh
+make build          # bin/agentlog-server, bin/agentlog
+make run-server     # 127.0.0.1:8080, ./data
+make test-race
+```
+
+## 엣지 CLI 사용법
+
+[Releases](https://github.com/Cybecho/agentlog/releases)에서 OS/아키텍처에 맞는 `agentlog` 바이너리를 받습니다
+(linux/darwin/windows × amd64/arm64).
+
+1. Web UI → **페어링·기기** → **6자리 페어링 코드 발급**
+2. 엣지 기기에서:
+   ```sh
+   agentlog pair https://agentlog.example.com 123456
+   ```
+3. Web UI의 **승인 대기** 목록에서 이름·색상을 지정해 **승인** (자동 승인: `AGENTLOG_AUTO_APPROVE_PAIRING=true`)
+4. 주기 수집 등록 — Linux는 `deploy/systemd/`의 user 타이머(5분 주기):
+   ```sh
+   cp deploy/systemd/agentlog-scan.{service,timer} ~/.config/systemd/user/
+   systemctl --user daemon-reload && systemctl --user enable --now agentlog-scan.timer
+   loginctl enable-linger "$USER"
+   ```
+
+| 명령 | 설명 |
+| --- | --- |
+| `agentlog pair <url> <code>` | 서버에 기기 등록, 토큰 저장 |
+| `agentlog scan --once` | 한 번 스캔·업로드 (타이머가 호출) |
+| `agentlog status` | 연결 상태 · 마지막 ACK · outbox 대기 건수 |
+| `agentlog doctor` | 런타임 경로 감지 · 파싱 시험 |
+
+토큰이 유출되면 Web UI에서 **토큰 재발급(rotate)** 또는 **폐기(revoke)** 하세요.
+
+## 설정
+
+| 환경 변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `AGENTLOG_LISTEN_ADDR` | `:8080` | 서버 리슨 주소 |
+| `AGENTLOG_DATA_DIR` | `/data` | SQLite 저장 경로 |
+| `AGENTLOG_AUTH_MODE` | `password` | `password` · `proxy` · `none` |
+| `AGENTLOG_ADMIN_PASSWORD` | — | `password` 모드 관리자 비밀번호 |
+| `AGENTLOG_PROXY_USER_HEADER` | `X-Forwarded-User` | `proxy` 모드에서 신뢰할 사용자 헤더 |
+| `AGENTLOG_AUTO_APPROVE_PAIRING` | `false` | 페어링 즉시 승인 |
+
+타임존(기본 `Asia/Seoul`), idle gap, 지연/오프라인/outbox 임계값, LLM 요약(Base URL · API Key · Model ·
+스케줄 hourly/daily/manual · 스니펫 포함 여부 · 커스텀 프롬프트)은 Web UI **설정** 탭에서 바꿉니다.
+API Key는 저장 후 다시 표시되지 않으며, 비워 두고 저장하면 기존 키가 유지됩니다.
+
+## 보안 · 인프라 중립
+
+- **최소 수집**: 원문 대화 · 비밀값은 전송하지 않습니다. 엣지에서 정제된 메타데이터만 나갑니다.
+- **기기별 Bearer 토큰**: 페어링·재발급 시 한 번만 표시되며, rotate/revoke로 즉시 교체·차단할 수 있습니다.
+- **관리 UI 인증**: 내장 비밀번호 로그인 또는 신뢰된 리버스 프록시(SSO) 헤더.
+- **컨테이너 하드닝**: distroless `nonroot`, 정적 바이너리, read-only rootfs, `cap_drop: ALL`.
+- **인프라 중립**: 특정 클라우드·VPN·프록시에 의존하지 않습니다. 단일 바이너리 + SQLite 파일 하나로 어디서나 동작하며,
+  Docker/Podman/Quadlet/Portainer/Kubernetes 어디에도 올릴 수 있습니다. 외부 노출 시에는 TLS 리버스 프록시를 앞에 두세요.
+- Web UI의 캘린더는 FullCalendar를 CDN에서 불러오며, 차단·오프라인 환경에서는 내장 주간 타임라인으로 자동 폴백합니다.
+
+## 라이선스
+
+[MIT](LICENSE)

@@ -1,0 +1,627 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Cybecho/agentlog/internal/blocks"
+	"github.com/Cybecho/agentlog/internal/store"
+	"github.com/Cybecho/agentlog/internal/summarizer"
+	"github.com/Cybecho/agentlog/pkg/protocol"
+)
+
+const (
+	pairCodeTTL        = 10 * time.Minute
+	maxIngestSessions  = 5_000
+	maxIngestEvents    = 50_000
+	recentBlocksLimit  = 10
+	maxBlockRangeDays  = 93
+	defaultCollectorHx = "#6b7280"
+)
+
+var (
+	pairCodeRe = regexp.MustCompile(`^[0-9]{6}$`)
+	colorRe    = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+)
+
+// service holds the business logic; handlers only translate HTTP <-> service.
+type service struct {
+	repo        store.Repository
+	engine      *blocks.Engine
+	sum         *summarizer.Summarizer
+	now         func() time.Time
+	autoApprove bool
+}
+
+func newToken() (string, error) {
+	b := make([]byte, 32) // 256-bit
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (sv *service) settings(ctx context.Context) (protocol.ServerSettings, *time.Location, error) {
+	st, err := sv.repo.GetSettings(ctx)
+	if err != nil {
+		return st, nil, err
+	}
+	loc, err := time.LoadLocation(st.Timezone)
+	if err != nil {
+		loc, _ = time.LoadLocation(blocks.DefaultTimezone)
+		if loc == nil {
+			loc = time.FixedZone("KST", 9*3600)
+		}
+	}
+	return st, loc, nil
+}
+
+// ---------------------------------------------------------------- pairing
+
+func (sv *service) createPairCode(ctx context.Context) (protocol.PairCodeResponse, error) {
+	exp := sv.now().Add(pairCodeTTL).Unix()
+	for range 8 {
+		n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+		if err != nil {
+			return protocol.PairCodeResponse{}, err
+		}
+		code := fmt.Sprintf("%06d", n.Int64())
+		err = sv.repo.CreatePairingCode(ctx, code, exp)
+		if errors.Is(err, store.ErrDuplicateKey) {
+			continue
+		}
+		if err != nil {
+			return protocol.PairCodeResponse{}, err
+		}
+		return protocol.PairCodeResponse{Code: code, ExpiresAt: exp}, nil
+	}
+	return protocol.PairCodeResponse{}, errors.New("could not allocate a unique pairing code")
+}
+
+func (sv *service) registerCollector(ctx context.Context, req protocol.PairRegisterRequest) (protocol.PairRegisterResponse, error) {
+	code := strings.TrimSpace(req.Code)
+	if !pairCodeRe.MatchString(code) {
+		return protocol.PairRegisterResponse{}, toAPIError(store.ErrInvalidCode)
+	}
+	token, err := newToken()
+	if err != nil {
+		return protocol.PairRegisterResponse{}, err
+	}
+	now := sv.now().Unix()
+	host := clip(strings.TrimSpace(req.Hostname), 255)
+	c := store.Collector{
+		ID:               uuid.NewString(),
+		Name:             host,
+		Color:            defaultCollectorHx,
+		Hostname:         host,
+		OS:               clip(req.OS, 64),
+		Arch:             clip(req.Arch, 64),
+		CollectorVersion: clip(req.CollectorVersion, 64),
+		TokenHash:        store.HashToken(token),
+		Approved:         sv.autoApprove,
+		LastHeartbeatAt:  now,
+		CreatedAt:        now,
+	}
+	if err := sv.repo.RegisterCollectorWithCode(ctx, code, now, c); err != nil {
+		return protocol.PairRegisterResponse{}, err
+	}
+	status := protocol.CollectorStatusPending
+	if c.Approved {
+		status = protocol.CollectorStatusOnline
+	}
+	return protocol.PairRegisterResponse{CollectorID: c.ID, Token: token, Approved: c.Approved, Status: status}, nil
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// ---------------------------------------------------------------- collectors
+
+func collectorStatus(c store.Collector, st protocol.ServerSettings, now int64) string {
+	switch {
+	case !c.Approved && !c.Revoked:
+		return protocol.CollectorStatusPending
+	case c.Revoked:
+		return protocol.CollectorStatusOffline
+	case c.Paused:
+		return protocol.CollectorStatusPaused
+	case c.LastError != "" || (st.OutboxAlertThreshold > 0 && c.OutboxPending >= st.OutboxAlertThreshold):
+		return protocol.CollectorStatusError
+	}
+	last := max(c.LastHeartbeatAt, c.LastIngestAt)
+	if last <= 0 {
+		return protocol.CollectorStatusOffline
+	}
+	age := now - last
+	switch {
+	case age <= int64(st.DelayedThresholdSec):
+		return protocol.CollectorStatusOnline
+	case age <= int64(st.OfflineThresholdSec):
+		return protocol.CollectorStatusDelayed
+	default:
+		return protocol.CollectorStatusOffline
+	}
+}
+
+func dayBounds(t time.Time, loc *time.Location) (int64, int64) {
+	l := t.In(loc)
+	start := time.Date(l.Year(), l.Month(), l.Day(), 0, 0, 0, 0, loc)
+	return start.Unix(), start.AddDate(0, 0, 1).Unix()
+}
+
+type todayUsage struct {
+	tokens map[string]protocol.TokenUsage
+	agents map[string][]string
+	byAgnt map[string]protocol.TokenUsage
+	total  protocol.TokenUsage
+}
+
+func (sv *service) today(ctx context.Context, loc *time.Location, collectorID string) (todayUsage, error) {
+	from, to := dayBounds(sv.now(), loc)
+	totals, err := sv.repo.TokenTotals(ctx, store.EventFilter{FromTS: from, ToTS: to, CollectorID: collectorID})
+	if err != nil {
+		return todayUsage{}, err
+	}
+	u := todayUsage{tokens: map[string]protocol.TokenUsage{}, agents: map[string][]string{}, byAgnt: map[string]protocol.TokenUsage{}}
+	for _, t := range totals {
+		ct := u.tokens[t.CollectorID]
+		ct.Add(t.Tokens)
+		u.tokens[t.CollectorID] = ct
+		if t.EventCount > 0 {
+			u.agents[t.CollectorID] = append(u.agents[t.CollectorID], t.Agent)
+		}
+		at := u.byAgnt[t.Agent]
+		at.Add(t.Tokens)
+		u.byAgnt[t.Agent] = at
+		u.total.Add(t.Tokens)
+	}
+	for k := range u.agents {
+		sort.Strings(u.agents[k])
+	}
+	return u, nil
+}
+
+func toInfo(c store.Collector, st protocol.ServerSettings, now int64, u todayUsage) protocol.CollectorInfo {
+	return protocol.CollectorInfo{
+		ID:               c.ID,
+		Name:             c.Name,
+		Color:            c.Color,
+		Hostname:         c.Hostname,
+		OS:               c.OS,
+		Arch:             c.Arch,
+		CollectorVersion: c.CollectorVersion,
+		Status:           collectorStatus(c, st, now),
+		Approved:         c.Approved,
+		Revoked:          c.Revoked,
+		Paused:           c.Paused,
+		OutboxPending:    c.OutboxPending,
+		LastHeartbeatAt:  c.LastHeartbeatAt,
+		LastIngestAt:     c.LastIngestAt,
+		LastError:        c.LastError,
+		TodayTokens:      u.tokens[c.ID],
+		ActiveAgents:     u.agents[c.ID],
+		Runtimes:         c.Runtimes,
+		CreatedAt:        c.CreatedAt,
+	}
+}
+
+func (sv *service) listCollectors(ctx context.Context) ([]protocol.CollectorInfo, todayUsage, error) {
+	st, loc, err := sv.settings(ctx)
+	if err != nil {
+		return nil, todayUsage{}, err
+	}
+	cols, err := sv.repo.ListCollectors(ctx)
+	if err != nil {
+		return nil, todayUsage{}, err
+	}
+	u, err := sv.today(ctx, loc, "")
+	if err != nil {
+		return nil, todayUsage{}, err
+	}
+	now := sv.now().Unix()
+	out := make([]protocol.CollectorInfo, 0, len(cols))
+	for _, c := range cols {
+		out = append(out, toInfo(c, st, now, u))
+	}
+	return out, u, nil
+}
+
+func (sv *service) getCollector(ctx context.Context, id string) (protocol.CollectorInfo, error) {
+	st, loc, err := sv.settings(ctx)
+	if err != nil {
+		return protocol.CollectorInfo{}, err
+	}
+	c, err := sv.repo.GetCollector(ctx, id)
+	if err != nil {
+		return protocol.CollectorInfo{}, err
+	}
+	u, err := sv.today(ctx, loc, id)
+	if err != nil {
+		return protocol.CollectorInfo{}, err
+	}
+	return toInfo(c, st, sv.now().Unix(), u), nil
+}
+
+func (sv *service) approveCollector(ctx context.Context, id string, req protocol.PairApproveRequest) (protocol.CollectorInfo, error) {
+	name := clip(strings.TrimSpace(req.Name), 100)
+	color := strings.TrimSpace(req.Color)
+	if color != "" && !colorRe.MatchString(color) {
+		return protocol.CollectorInfo{}, errBadRequest("color must be #RRGGBB")
+	}
+	c, err := sv.repo.GetCollector(ctx, id)
+	if err != nil {
+		return protocol.CollectorInfo{}, err
+	}
+	if c.Revoked {
+		return protocol.CollectorInfo{}, newErr(http.StatusConflict, "collector_revoked", "revoked collectors cannot be approved")
+	}
+	if _, err := sv.repo.ApproveCollector(ctx, id, name, color); err != nil {
+		return protocol.CollectorInfo{}, err
+	}
+	return sv.getCollector(ctx, id)
+}
+
+func (sv *service) rotateToken(ctx context.Context, id string) (protocol.CollectorRotateResponse, error) {
+	token, err := newToken()
+	if err != nil {
+		return protocol.CollectorRotateResponse{}, err
+	}
+	if err := sv.repo.RotateCollectorToken(ctx, id, store.HashToken(token)); err != nil {
+		return protocol.CollectorRotateResponse{}, err
+	}
+	return protocol.CollectorRotateResponse{CollectorID: id, Token: token}, nil
+}
+
+func (sv *service) revokeCollector(ctx context.Context, id string) error {
+	return sv.repo.RevokeCollector(ctx, id)
+}
+
+func (sv *service) deleteCollector(ctx context.Context, id string) error {
+	return sv.repo.DeleteCollector(ctx, id)
+}
+
+// ---------------------------------------------------------------- ingest
+
+func (sv *service) authenticateCollector(ctx context.Context, bearer string) (store.Collector, error) {
+	if bearer == "" {
+		return store.Collector{}, errInvalidToken
+	}
+	c, err := sv.repo.GetCollectorByTokenHash(ctx, store.HashToken(bearer))
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Collector{}, errInvalidToken
+	}
+	if err != nil {
+		return store.Collector{}, err
+	}
+	if c.Revoked {
+		return store.Collector{}, errInvalidToken
+	}
+	if !c.Approved {
+		return store.Collector{}, errNotApproved
+	}
+	return c, nil
+}
+
+func (sv *service) ingest(ctx context.Context, c store.Collector, req protocol.IngestRequest) (protocol.IngestResponse, error) {
+	if req.Schema != "" && req.Schema != protocol.SchemaVersion {
+		return protocol.IngestResponse{}, errBadRequest(fmt.Sprintf("unsupported schema %q (want %q)", req.Schema, protocol.SchemaVersion))
+	}
+	if len(req.Sessions) > maxIngestSessions || len(req.Events) > maxIngestEvents {
+		return protocol.IngestResponse{}, errPayloadTooBig
+	}
+	for i := range req.Sessions {
+		req.Sessions[i].CollectorID = c.ID
+		if err := req.Sessions[i].Validate(); err != nil {
+			return protocol.IngestResponse{}, errBadRequest(fmt.Sprintf("sessions[%d]: %v", i, err))
+		}
+	}
+	for i := range req.Events {
+		req.Events[i].CollectorID = c.ID
+		if err := req.Events[i].Validate(); err != nil {
+			return protocol.IngestResponse{}, errBadRequest(fmt.Sprintf("events[%d]: %v", i, err))
+		}
+	}
+	now := sv.now().Unix()
+	r, err := sv.repo.Ingest(ctx, c.ID, req.Heartbeat, req.Sessions, req.Events, now)
+	if err != nil {
+		return protocol.IngestResponse{}, err
+	}
+	return protocol.IngestResponse{
+		OK:                   true,
+		AcceptedSessions:     r.AcceptedSessions,
+		IgnoredStaleSessions: r.IgnoredStaleSessions,
+		AcceptedEvents:       r.AcceptedEvents,
+		ServerTime:           now,
+	}, nil
+}
+
+// ---------------------------------------------------------------- dashboard / blocks
+
+func (sv *service) dashboard(ctx context.Context) (protocol.DashboardSummary, error) {
+	st, _, err := sv.settings(ctx)
+	if err != nil {
+		return protocol.DashboardSummary{}, err
+	}
+	infos, u, err := sv.listCollectors(ctx)
+	if err != nil {
+		return protocol.DashboardSummary{}, err
+	}
+	d := protocol.DashboardSummary{
+		TodayTokens:   u.total,
+		TokensByAgent: u.byAgnt,
+		Collectors:    infos,
+	}
+	for _, c := range infos {
+		switch c.Status {
+		case protocol.CollectorStatusOnline:
+			d.OnlineCount++
+		case protocol.CollectorStatusDelayed:
+			d.DelayedCount++
+		case protocol.CollectorStatusOffline:
+			d.OfflineCount++
+		case protocol.CollectorStatusError:
+			d.ErrorCount++
+		case protocol.CollectorStatusPaused:
+			d.PausedCount++
+		case protocol.CollectorStatusPending:
+			d.PendingCount++
+		}
+	}
+	now := sv.now()
+	resp, err := sv.engine.Compute(ctx, blocks.Query{
+		FromTS: now.Add(-24 * time.Hour).Unix(), ToTS: now.Unix() + 1,
+		IdleGapMin: st.IdleGapMinutes, Timezone: st.Timezone,
+	})
+	if err != nil {
+		return protocol.DashboardSummary{}, err
+	}
+	for i := len(resp.Blocks) - 1; i >= 0 && len(d.RecentBlocks) < recentBlocksLimit; i-- {
+		d.RecentBlocks = append(d.RecentBlocks, resp.Blocks[i])
+	}
+	return d, nil
+}
+
+type blocksParams struct {
+	From, To, IdleGap, Collector, Agent, Project, Q string
+}
+
+// parseTimeParam accepts epoch seconds, RFC3339 or YYYY-MM-DD (in loc).
+// For dates, endOfDay selects the following midnight.
+func parseTimeParam(v string, loc *time.Location, endOfDay bool) (int64, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, nil
+	}
+	if n, err := parseInt64(v); err == nil {
+		return n, nil
+	}
+	if t, err := time.Parse(time.RFC3339, v); err == nil {
+		return t.Unix(), nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", v, loc); err == nil {
+		if endOfDay {
+			t = t.AddDate(0, 0, 1)
+		}
+		return t.Unix(), nil
+	}
+	return 0, fmt.Errorf("invalid time %q (use epoch seconds, RFC3339 or YYYY-MM-DD)", v)
+}
+
+func parseInt64(v string) (int64, error) {
+	var n int64
+	if v == "" {
+		return 0, errors.New("empty")
+	}
+	for _, r := range v {
+		if r < '0' || r > '9' {
+			return 0, errors.New("not a number")
+		}
+		n = n*10 + int64(r-'0')
+		if n > 1<<50 {
+			return 0, errors.New("too large")
+		}
+	}
+	return n, nil
+}
+
+func (sv *service) idleGap(v string, st protocol.ServerSettings) (int, error) {
+	if strings.TrimSpace(v) == "" {
+		if st.IdleGapMinutes > 0 {
+			return st.IdleGapMinutes, nil
+		}
+		return blocks.DefaultIdleGapMinutes, nil
+	}
+	n, err := parseInt64(strings.TrimSpace(v))
+	if err != nil || n < 1 || n > 1440 {
+		return 0, errBadRequest("idle_gap must be an integer between 1 and 1440 minutes")
+	}
+	return int(n), nil
+}
+
+func (sv *service) blocks(ctx context.Context, p blocksParams) (protocol.BlocksResponse, error) {
+	st, loc, err := sv.settings(ctx)
+	if err != nil {
+		return protocol.BlocksResponse{}, err
+	}
+	from, err := parseTimeParam(p.From, loc, false)
+	if err != nil {
+		return protocol.BlocksResponse{}, errBadRequest("from: " + err.Error())
+	}
+	to, err := parseTimeParam(p.To, loc, true)
+	if err != nil {
+		return protocol.BlocksResponse{}, errBadRequest("to: " + err.Error())
+	}
+	now := sv.now()
+	if to == 0 {
+		to = now.Unix() + 1
+	}
+	if from == 0 {
+		from = to - 24*3600
+	}
+	if from >= to {
+		return protocol.BlocksResponse{}, errBadRequest("from must be before to")
+	}
+	if to-from > maxBlockRangeDays*24*3600 {
+		return protocol.BlocksResponse{}, errBadRequest(fmt.Sprintf("range must not exceed %d days", maxBlockRangeDays))
+	}
+	gap, err := sv.idleGap(p.IdleGap, st)
+	if err != nil {
+		return protocol.BlocksResponse{}, err
+	}
+	return sv.engine.Compute(ctx, blocks.Query{
+		FromTS: from, ToTS: to, IdleGapMin: gap, Timezone: st.Timezone,
+		CollectorID: strings.TrimSpace(p.Collector), Agent: strings.TrimSpace(p.Agent),
+		Project: p.Project, Q: p.Q,
+	})
+}
+
+func (sv *service) journal(ctx context.Context, date string, p blocksParams) (protocol.BlocksResponse, error) {
+	_, loc, err := sv.settings(ctx)
+	if err != nil {
+		return protocol.BlocksResponse{}, err
+	}
+	var day time.Time
+	if strings.TrimSpace(date) == "" {
+		n := sv.now().In(loc)
+		day = time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, loc)
+	} else {
+		day, err = time.ParseInLocation("2006-01-02", strings.TrimSpace(date), loc)
+		if err != nil {
+			return protocol.BlocksResponse{}, errBadRequest("date must be YYYY-MM-DD")
+		}
+	}
+	p.From = fmt.Sprint(day.Unix())
+	p.To = fmt.Sprint(day.AddDate(0, 0, 1).Unix())
+	return sv.blocks(ctx, p)
+}
+
+type resummarizeResult struct {
+	OK         bool   `json:"ok"`
+	Status     string `json:"status"`
+	LLMSummary string `json:"llm_summary"`
+	LLMNotes   string `json:"llm_notes"`
+	Error      string `json:"error,omitempty"`
+	// Block is the work block with the refreshed LLM fields applied, so the
+	// UI can update its detail modal without refetching.
+	Block *protocol.WorkBlock `json:"block,omitempty"`
+}
+
+func (sv *service) resummarize(ctx context.Context, blockID, idleGap string) (resummarizeResult, error) {
+	if sv.sum == nil {
+		return resummarizeResult{}, errLLMDisabled
+	}
+	st, _, err := sv.settings(ctx)
+	if err != nil {
+		return resummarizeResult{}, err
+	}
+	if !summarizer.IsEnabled(st.LLM) {
+		return resummarizeResult{}, errLLMDisabled
+	}
+	gap, err := sv.idleGap(idleGap, st)
+	if err != nil {
+		return resummarizeResult{}, err
+	}
+	b, err := sv.engine.FindBlock(ctx, blockID, gap, st.Timezone, sv.now())
+	if err != nil {
+		return resummarizeResult{}, err
+	}
+	res, err := sv.sum.SummarizeBlock(ctx, b)
+	if errors.Is(err, summarizer.ErrDisabled) {
+		return resummarizeResult{}, errLLMDisabled
+	}
+	if err != nil && res.Status == "" {
+		return resummarizeResult{}, err
+	}
+	b.LLMStatus, b.LLMSummary, b.LLMNotes = res.Status, res.LLMSummary, res.LLMNotes
+	out := resummarizeResult{OK: true, Status: res.Status, LLMSummary: res.LLMSummary, LLMNotes: res.LLMNotes, Block: &b}
+	if err != nil {
+		out.Error = "LLM summary failed; rule-based summary retained"
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------- settings
+
+func redactSettings(st protocol.ServerSettings) protocol.ServerSettings {
+	st.LLM.HasAPIKey = st.LLM.APIKey != ""
+	st.LLM.APIKey = ""
+	return st
+}
+
+func validateSettings(st protocol.ServerSettings) error {
+	if _, err := time.LoadLocation(st.Timezone); err != nil || strings.TrimSpace(st.Timezone) == "" {
+		return errBadRequest("timezone must be a valid IANA zone (e.g. Asia/Seoul)")
+	}
+	if st.IdleGapMinutes < 1 || st.IdleGapMinutes > 1440 {
+		return errBadRequest("idle_gap_minutes must be between 1 and 1440")
+	}
+	if st.DelayedThresholdSec < 1 || st.OfflineThresholdSec <= st.DelayedThresholdSec {
+		return errBadRequest("thresholds must satisfy 0 < delayed_threshold_sec < offline_threshold_sec")
+	}
+	if st.OutboxAlertThreshold < 0 {
+		return errBadRequest("outbox_alert_threshold must be >= 0")
+	}
+	switch st.LLM.Schedule {
+	case "hourly", "daily", "manual":
+	default:
+		return errBadRequest("llm.schedule must be hourly, daily or manual")
+	}
+	if b := strings.TrimSpace(st.LLM.BaseURL); b != "" {
+		u, err := url.Parse(b)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errBadRequest("llm.base_url must be an http(s) URL")
+		}
+	}
+	if len(st.LLM.CustomPrompt) > 4000 {
+		return errBadRequest("llm.custom_prompt is too long (max 4000 bytes)")
+	}
+	return nil
+}
+
+func (sv *service) getSettings(ctx context.Context) (protocol.ServerSettings, error) {
+	st, err := sv.repo.GetSettings(ctx)
+	if err != nil {
+		return st, err
+	}
+	return redactSettings(st), nil
+}
+
+func (sv *service) putSettings(ctx context.Context, in protocol.ServerSettings) (protocol.ServerSettings, error) {
+	cur, err := sv.repo.GetSettings(ctx)
+	if err != nil {
+		return protocol.ServerSettings{}, err
+	}
+	in.Timezone = strings.TrimSpace(in.Timezone)
+	in.LLM.BaseURL = strings.TrimSpace(in.LLM.BaseURL)
+	in.LLM.Model = strings.TrimSpace(in.LLM.Model)
+	in.LLM.Schedule = strings.ToLower(strings.TrimSpace(in.LLM.Schedule))
+	if in.LLM.Schedule == "" {
+		in.LLM.Schedule = cur.LLM.Schedule
+	}
+	if strings.TrimSpace(in.LLM.APIKey) == "" {
+		in.LLM.APIKey = cur.LLM.APIKey
+	}
+	if err := validateSettings(in); err != nil {
+		return protocol.ServerSettings{}, err
+	}
+	if err := sv.repo.SaveSettings(ctx, in); err != nil {
+		return protocol.ServerSettings{}, err
+	}
+	return redactSettings(in), nil
+}

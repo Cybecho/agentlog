@@ -1,0 +1,13 @@
+[Unit]
+Description=Run AgentLog edge scan every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+AccuracySec=30s
+Persistent=true
+Unit=agentlog-scan.service
+
+[Install]
+WantedBy=timers.target

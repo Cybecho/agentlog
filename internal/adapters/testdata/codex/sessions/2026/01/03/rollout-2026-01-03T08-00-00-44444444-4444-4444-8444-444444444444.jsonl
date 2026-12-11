@@ -1,0 +1,5 @@
+{"timestamp": "2026-01-03T08:00:00.000Z", "ordinal": null, "type": "session_meta", "payload": {"id": "44444444-4444-4444-8444-444444444444", "timestamp": "2026-01-03T08:00:00.000Z", "cwd": "/home/tester/work/legacy"}}
+{"timestamp": "2026-01-03T08:00:01.000Z", "ordinal": null, "type": "turn_context", "payload": {"model": "gpt-old"}}
+{"timestamp": "2026-01-03T08:00:02.000Z", "ordinal": null, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0, "total_tokens": 100}}}}
+{"timestamp": "2026-01-03T08:00:03.000Z", "ordinal": null, "type": "event_msg", "payload": {"type": "token_count", "info": null}}
+{"timestamp": "2026-01-03T08:00:04.000Z", "ordinal": null, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 200, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 50, "reasoning_output_tokens": 0, "total_tokens": 250}}}}

@@ -1,0 +1,688 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Cybecho/agentlog/pkg/protocol"
+
+	_ "modernc.org/sqlite" // registers the "sqlite" driver
+)
+
+const settingsKey = "server_settings"
+
+// SQLiteStore is the SQLite (WAL) implementation of Repository.
+type SQLiteStore struct {
+	db  *sql.DB
+	now func() time.Time
+}
+
+var _ Repository = (*SQLiteStore)(nil)
+
+// OpenSQLite opens (or creates) the database at path with WAL mode,
+// busy_timeout=5000, foreign_keys=ON and synchronous=NORMAL, then applies
+// pending migrations.
+func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("store: empty database path")
+	}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Set("_txlock", "immediate")
+	dsn := "file:" + path + "?" + q.Encode()
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open: %w", err)
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+
+	s := &SQLiteStore{db: db, now: time.Now}
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: ping: %w", err)
+	}
+	if err := s.migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *SQLiteStore) migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version    INTEGER PRIMARY KEY,
+		applied_at INTEGER NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("store: create schema_migrations: %w", err)
+	}
+	for i, stmt := range migrations {
+		version := i + 1
+		err := s.withTx(ctx, func(tx *sql.Tx) error {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				return nil
+			}
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, version, s.now().Unix())
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("store: migration v%d: %w", version, err)
+		}
+	}
+	return nil
+}
+
+// SchemaVersion returns the highest applied migration version.
+func (s *SQLiteStore) SchemaVersion(ctx context.Context) (int, error) {
+	var v sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&v)
+	return int(v.Int64), err
+}
+
+func (s *SQLiteStore) withTx(ctx context.Context, fn func(tx *sql.Tx) error) (err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			_ = tx.Rollback()
+			panic(p)
+		}
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if err = fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Ping checks database connectivity.
+func (s *SQLiteStore) Ping(ctx context.Context) error {
+	var one int
+	return s.db.QueryRowContext(ctx, `SELECT 1`).Scan(&one)
+}
+
+// Close closes the database.
+func (s *SQLiteStore) Close() error { return s.db.Close() }
+
+// ---------------------------------------------------------------- collectors
+
+const collectorCols = `id, name, color, hostname, os, arch, collector_version, token_hash,
+	approved, revoked, paused, outbox_pending, last_heartbeat_at, last_ingest_at,
+	last_error, runtimes_json, created_at`
+
+type rowScanner interface{ Scan(dest ...any) error }
+
+func scanCollector(r rowScanner) (Collector, error) {
+	var c Collector
+	var approved, revoked, paused int
+	var runtimes string
+	if err := r.Scan(&c.ID, &c.Name, &c.Color, &c.Hostname, &c.OS, &c.Arch, &c.CollectorVersion,
+		&c.TokenHash, &approved, &revoked, &paused, &c.OutboxPending, &c.LastHeartbeatAt,
+		&c.LastIngestAt, &c.LastError, &runtimes, &c.CreatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return c, ErrNotFound
+		}
+		return c, err
+	}
+	c.Approved, c.Revoked, c.Paused = approved != 0, revoked != 0, paused != 0
+	if runtimes != "" && runtimes != "{}" && runtimes != "null" {
+		_ = json.Unmarshal([]byte(runtimes), &c.Runtimes)
+	}
+	return c, nil
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" {
+		return "{}"
+	}
+	return string(b)
+}
+
+// GetCollector returns a collector by ID.
+func (s *SQLiteStore) GetCollector(ctx context.Context, id string) (Collector, error) {
+	return scanCollector(s.db.QueryRowContext(ctx, `SELECT `+collectorCols+` FROM collectors WHERE id = ?`, id))
+}
+
+// GetCollectorByTokenHash returns the collector owning the given token hash.
+func (s *SQLiteStore) GetCollectorByTokenHash(ctx context.Context, tokenHash string) (Collector, error) {
+	if tokenHash == "" {
+		return Collector{}, ErrNotFound
+	}
+	return scanCollector(s.db.QueryRowContext(ctx, `SELECT `+collectorCols+` FROM collectors WHERE token_hash = ?`, tokenHash))
+}
+
+// ListCollectors returns all collectors ordered by creation time.
+func (s *SQLiteStore) ListCollectors(ctx context.Context) ([]Collector, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+collectorCols+` FROM collectors ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Collector
+	for rows.Next() {
+		c, err := scanCollector(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ApproveCollector marks a collector approved and sets its display name/color.
+// Empty name or color keeps the current value.
+func (s *SQLiteStore) ApproveCollector(ctx context.Context, id, name, color string) (Collector, error) {
+	var out Collector
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE collectors SET approved = 1,
+			name = CASE WHEN ? <> '' THEN ? ELSE name END,
+			color = CASE WHEN ? <> '' THEN ? ELSE color END
+			WHERE id = ?`, name, name, color, color, id)
+		if err != nil {
+			return err
+		}
+		if err := requireAffected(res); err != nil {
+			return err
+		}
+		out, err = scanCollector(tx.QueryRowContext(ctx, `SELECT `+collectorCols+` FROM collectors WHERE id = ?`, id))
+		return err
+	})
+	return out, err
+}
+
+func requireAffected(res sql.Result) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RevokeCollector permanently revokes a collector's token.
+func (s *SQLiteStore) RevokeCollector(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE collectors SET revoked = 1 WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	return requireAffected(res)
+}
+
+// RotateCollectorToken replaces the token hash of a collector.
+func (s *SQLiteStore) RotateCollectorToken(ctx context.Context, id, newTokenHash string) error {
+	if newTokenHash == "" {
+		return errors.New("store: empty token hash")
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE collectors SET token_hash = ? WHERE id = ?`, newTokenHash, id)
+	if err != nil {
+		return err
+	}
+	return requireAffected(res)
+}
+
+// DeleteCollector removes a collector and (via cascade) its sessions/events.
+func (s *SQLiteStore) DeleteCollector(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM collectors WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	return requireAffected(res)
+}
+
+// ---------------------------------------------------------------- pairing
+
+// CreatePairingCode stores a new pairing code. Expired codes are purged.
+func (s *SQLiteStore) CreatePairingCode(ctx context.Context, code string, expiresAt int64) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pairing_codes WHERE expires_at < ?`, s.now().Add(-24*time.Hour).Unix()); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO pairing_codes(code, expires_at) VALUES (?, ?)`, code, expiresAt)
+		if err != nil && isConstraintErr(err) {
+			return ErrDuplicateKey
+		}
+		return err
+	})
+}
+
+func isConstraintErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "constraint")
+}
+
+// RegisterCollectorWithCode consumes a one-time pairing code and inserts the collector.
+func (s *SQLiteStore) RegisterCollectorWithCode(ctx context.Context, code string, now int64, c Collector) error {
+	if c.ID == "" || c.TokenHash == "" {
+		return errors.New("store: collector id and token hash are required")
+	}
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		var expiresAt int64
+		var usedAt sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT expires_at, used_at FROM pairing_codes WHERE code = ?`, code).Scan(&expiresAt, &usedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrInvalidCode
+		}
+		if err != nil {
+			return err
+		}
+		if usedAt.Valid {
+			return ErrCodeUsed
+		}
+		if now >= expiresAt {
+			return ErrCodeExpired
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE pairing_codes SET used_at = ? WHERE code = ? AND used_at IS NULL`, now, code)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrCodeUsed
+		}
+		if c.CreatedAt == 0 {
+			c.CreatedAt = now
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO collectors(`+collectorCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			c.ID, c.Name, c.Color, c.Hostname, c.OS, c.Arch, c.CollectorVersion, c.TokenHash,
+			b2i(c.Approved), b2i(c.Revoked), b2i(c.Paused), c.OutboxPending, c.LastHeartbeatAt,
+			c.LastIngestAt, c.LastError, mustJSON(c.Runtimes), c.CreatedAt)
+		if isConstraintErr(err) {
+			return ErrDuplicateKey
+		}
+		return err
+	})
+}
+
+// ---------------------------------------------------------------- ingest
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+const upsertSessionSQL = `INSERT INTO sessions(collector_id, agent, thread_id, parent_ref, source_seq,
+	parser_version, project, title, gateway, started_at, last_activity_at, evidence_json, updated_at)
+	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+	ON CONFLICT(collector_id, agent, thread_id) DO UPDATE SET
+		parent_ref = excluded.parent_ref,
+		source_seq = excluded.source_seq,
+		parser_version = excluded.parser_version,
+		project = excluded.project,
+		title = excluded.title,
+		gateway = excluded.gateway,
+		started_at = excluded.started_at,
+		last_activity_at = excluded.last_activity_at,
+		evidence_json = excluded.evidence_json,
+		updated_at = excluded.updated_at
+	WHERE excluded.source_seq >= sessions.source_seq`
+
+func upsertSessions(ctx context.Context, x execer, collectorID string, sessions []protocol.SessionMeta, now int64) (accepted, stale int, err error) {
+	for _, m := range sessions {
+		if err := m.Validate(); err != nil {
+			return 0, 0, err
+		}
+		res, err := x.ExecContext(ctx, upsertSessionSQL, collectorID, m.Agent, m.ThreadID, m.ParentRef,
+			m.SourceSeq, m.ParserVersion, m.Project, m.Title, m.Gateway, m.StartedAt, m.LastActivityAt,
+			mustJSON(m.Evidence), now)
+		if err != nil {
+			return 0, 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, 0, err
+		}
+		if n == 0 {
+			stale++
+		} else {
+			accepted++
+		}
+	}
+	return accepted, stale, nil
+}
+
+const upsertEventSQL = `INSERT INTO usage_events(collector_id, agent, thread_id, source_event_id, event_ts,
+	model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+	tool_counts_json, error_count, snippet, parser_version)
+	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	ON CONFLICT(collector_id, agent, thread_id, source_event_id) DO UPDATE SET
+		event_ts = excluded.event_ts,
+		model = excluded.model,
+		input_tokens = excluded.input_tokens,
+		output_tokens = excluded.output_tokens,
+		cache_read_tokens = excluded.cache_read_tokens,
+		cache_write_tokens = excluded.cache_write_tokens,
+		reasoning_tokens = excluded.reasoning_tokens,
+		tool_counts_json = excluded.tool_counts_json,
+		error_count = excluded.error_count,
+		snippet = excluded.snippet,
+		parser_version = excluded.parser_version`
+
+func upsertEvents(ctx context.Context, x execer, collectorID string, events []protocol.UsageEvent) (int, error) {
+	n := 0
+	for _, e := range events {
+		if err := e.Validate(); err != nil {
+			return 0, err
+		}
+		t := e.Tokens
+		if _, err := x.ExecContext(ctx, upsertEventSQL, collectorID, e.Agent, e.ThreadID, e.SourceEventID,
+			e.EventTS, e.Model, t.Input, t.Output, t.CacheRead, t.CacheWrite, t.Reasoning,
+			mustJSON(e.ToolCounts), e.ErrorCount, e.Snippet, e.ParserVersion); err != nil {
+			return 0, err
+		}
+		n++
+	}
+	return n, nil
+}
+
+// UpsertSessions upserts sessions, ignoring stale ones (existing source_seq > new).
+func (s *SQLiteStore) UpsertSessions(ctx context.Context, collectorID string, sessions []protocol.SessionMeta) (accepted, stale int, err error) {
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		accepted, stale, err = upsertSessions(ctx, tx, collectorID, sessions, s.now().Unix())
+		return err
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return accepted, stale, nil
+}
+
+// UpsertEvents idempotently upserts usage events.
+func (s *SQLiteStore) UpsertEvents(ctx context.Context, collectorID string, events []protocol.UsageEvent) (int, error) {
+	var n int
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		n, err = upsertEvents(ctx, tx, collectorID, events)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// Ingest applies one collector batch atomically.
+func (s *SQLiteStore) Ingest(ctx context.Context, collectorID string, hb *protocol.HeartbeatPayload,
+	sessions []protocol.SessionMeta, events []protocol.UsageEvent, now int64) (IngestResult, error) {
+	var r IngestResult
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var res sql.Result
+		var err error
+		if hb != nil {
+			res, err = tx.ExecContext(ctx, `UPDATE collectors SET
+				collector_version = CASE WHEN ? <> '' THEN ? ELSE collector_version END,
+				hostname = CASE WHEN ? <> '' THEN ? ELSE hostname END,
+				os = CASE WHEN ? <> '' THEN ? ELSE os END,
+				arch = CASE WHEN ? <> '' THEN ? ELSE arch END,
+				outbox_pending = ?, paused = ?, last_error = ?, runtimes_json = ?,
+				last_heartbeat_at = ?, last_ingest_at = ?
+				WHERE id = ?`,
+				hb.CollectorVersion, hb.CollectorVersion, hb.Hostname, hb.Hostname, hb.OS, hb.OS,
+				hb.Arch, hb.Arch, hb.OutboxPending, b2i(hb.Paused), hb.LastError, mustJSON(hb.Runtimes),
+				now, now, collectorID)
+		} else {
+			res, err = tx.ExecContext(ctx, `UPDATE collectors SET last_ingest_at = ? WHERE id = ?`, now, collectorID)
+		}
+		if err != nil {
+			return err
+		}
+		if err := requireAffected(res); err != nil {
+			return err
+		}
+		r.AcceptedSessions, r.IgnoredStaleSessions, err = upsertSessions(ctx, tx, collectorID, sessions, now)
+		if err != nil {
+			return err
+		}
+		r.AcceptedEvents, err = upsertEvents(ctx, tx, collectorID, events)
+		return err
+	})
+	if err != nil {
+		return IngestResult{}, err
+	}
+	return r, nil
+}
+
+// ---------------------------------------------------------------- queries
+
+// ListSessions returns sessions matching the filter.
+func (s *SQLiteStore) ListSessions(ctx context.Context, f SessionFilter) ([]protocol.SessionMeta, error) {
+	q := `SELECT collector_id, agent, thread_id, parent_ref, source_seq, parser_version, project, title,
+		gateway, started_at, last_activity_at, evidence_json FROM sessions WHERE 1=1`
+	var args []any
+	if f.CollectorID != "" {
+		q += ` AND collector_id = ?`
+		args = append(args, f.CollectorID)
+	}
+	if f.Agent != "" {
+		q += ` AND agent = ?`
+		args = append(args, f.Agent)
+	}
+	q += ` ORDER BY collector_id, agent, thread_id`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.SessionMeta
+	for rows.Next() {
+		var m protocol.SessionMeta
+		var ev string
+		if err := rows.Scan(&m.CollectorID, &m.Agent, &m.ThreadID, &m.ParentRef, &m.SourceSeq,
+			&m.ParserVersion, &m.Project, &m.Title, &m.Gateway, &m.StartedAt, &m.LastActivityAt, &ev); err != nil {
+			return nil, err
+		}
+		m.Schema = protocol.SchemaVersion
+		_ = json.Unmarshal([]byte(ev), &m.Evidence)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func eventWhere(f EventFilter) (string, []any) {
+	w := ` WHERE 1=1`
+	var args []any
+	if f.FromTS > 0 {
+		w += ` AND event_ts >= ?`
+		args = append(args, f.FromTS)
+	}
+	if f.ToTS > 0 {
+		w += ` AND event_ts < ?`
+		args = append(args, f.ToTS)
+	}
+	if f.CollectorID != "" {
+		w += ` AND collector_id = ?`
+		args = append(args, f.CollectorID)
+	}
+	if f.Agent != "" {
+		w += ` AND agent = ?`
+		args = append(args, f.Agent)
+	}
+	return w, args
+}
+
+// ListEvents returns events matching the filter ordered by event_ts.
+func (s *SQLiteStore) ListEvents(ctx context.Context, f EventFilter) ([]protocol.UsageEvent, error) {
+	w, args := eventWhere(f)
+	rows, err := s.db.QueryContext(ctx, `SELECT collector_id, agent, thread_id, source_event_id, event_ts,
+		model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+		tool_counts_json, error_count, snippet, parser_version FROM usage_events`+w+
+		` ORDER BY event_ts, collector_id, agent, thread_id, source_event_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.UsageEvent
+	for rows.Next() {
+		var e protocol.UsageEvent
+		var tools string
+		if err := rows.Scan(&e.CollectorID, &e.Agent, &e.ThreadID, &e.SourceEventID, &e.EventTS, &e.Model,
+			&e.Tokens.Input, &e.Tokens.Output, &e.Tokens.CacheRead, &e.Tokens.CacheWrite, &e.Tokens.Reasoning,
+			&tools, &e.ErrorCount, &e.Snippet, &e.ParserVersion); err != nil {
+			return nil, err
+		}
+		if tools != "" && tools != "{}" {
+			_ = json.Unmarshal([]byte(tools), &e.ToolCounts)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// TokenTotals aggregates tokens per (collector, agent) for the filter.
+func (s *SQLiteStore) TokenTotals(ctx context.Context, f EventFilter) ([]TokenTotal, error) {
+	w, args := eventWhere(f)
+	rows, err := s.db.QueryContext(ctx, `SELECT collector_id, agent,
+		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+		COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), COUNT(*)
+		FROM usage_events`+w+` GROUP BY collector_id, agent ORDER BY collector_id, agent`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TokenTotal
+	for rows.Next() {
+		var t TokenTotal
+		if err := rows.Scan(&t.CollectorID, &t.Agent, &t.Tokens.Input, &t.Tokens.Output, &t.Tokens.CacheRead,
+			&t.Tokens.CacheWrite, &t.Tokens.Reasoning, &t.EventCount); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ---------------------------------------------------------------- block summaries
+
+// GetBlockSummaries returns cached summaries for the given block IDs.
+func (s *SQLiteStore) GetBlockSummaries(ctx context.Context, blockIDs []string) (map[string]BlockSummary, error) {
+	out := make(map[string]BlockSummary, len(blockIDs))
+	const chunk = 500
+	for start := 0; start < len(blockIDs); start += chunk {
+		end := min(start+chunk, len(blockIDs))
+		ids := blockIDs[start:end]
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		rows, err := s.db.QueryContext(ctx, `SELECT block_id, evidence_hash, llm_summary, llm_notes, status, model, updated_at
+			FROM block_summaries WHERE block_id IN (`+ph+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var b BlockSummary
+			if err := rows.Scan(&b.BlockID, &b.EvidenceHash, &b.LLMSummary, &b.LLMNotes, &b.Status, &b.Model, &b.UpdatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[b.BlockID] = b
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// UpsertBlockSummary stores a block summary.
+func (s *SQLiteStore) UpsertBlockSummary(ctx context.Context, b BlockSummary) error {
+	if b.BlockID == "" {
+		return errors.New("store: block_id is required")
+	}
+	if b.UpdatedAt == 0 {
+		b.UpdatedAt = s.now().Unix()
+	}
+	if b.Status == "" {
+		b.Status = protocol.LLMStatusNone
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO block_summaries(block_id, evidence_hash, llm_summary, llm_notes, status, model, updated_at)
+		VALUES (?,?,?,?,?,?,?)
+		ON CONFLICT(block_id) DO UPDATE SET evidence_hash = excluded.evidence_hash, llm_summary = excluded.llm_summary,
+		llm_notes = excluded.llm_notes, status = excluded.status, model = excluded.model, updated_at = excluded.updated_at`,
+		b.BlockID, b.EvidenceHash, b.LLMSummary, b.LLMNotes, b.Status, b.Model, b.UpdatedAt)
+	return err
+}
+
+// ---------------------------------------------------------------- settings
+
+// GetSettings returns stored settings merged over defaults.
+func (s *SQLiteStore) GetSettings(ctx context.Context) (protocol.ServerSettings, error) {
+	st := protocol.DefaultServerSettings()
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM settings WHERE key = ?`, settingsKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return protocol.DefaultServerSettings(), fmt.Errorf("store: decode settings: %w", err)
+	}
+	st.LLM.HasAPIKey = st.LLM.APIKey != ""
+	return st, nil
+}
+
+// SaveSettings persists settings (including the API key).
+func (s *SQLiteStore) SaveSettings(ctx context.Context, st protocol.ServerSettings) error {
+	st.LLM.HasAPIKey = st.LLM.APIKey != ""
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO settings(key, value_json, updated_at) VALUES (?,?,?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		settingsKey, string(b), s.now().Unix())
+	return err
+}
+
+// ---------------------------------------------------------------- backup
+
+// BackupTo writes a consistent online snapshot of the database to dstPath
+// using VACUUM INTO. dstPath must not already exist.
+func (s *SQLiteStore) BackupTo(ctx context.Context, dstPath string) error {
+	if strings.TrimSpace(dstPath) == "" {
+		return errors.New("store: empty backup path")
+	}
+	if _, err := os.Stat(dstPath); err == nil {
+		return fmt.Errorf("store: backup destination %q already exists", dstPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, dstPath); err != nil {
+		return fmt.Errorf("store: backup: %w", err)
+	}
+	return nil
+}

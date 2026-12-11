@@ -1,0 +1,1 @@
+{"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-01-02T11:00:05Z", "model": "FULL-POISON-MODEL", "input_tokens": 999999, "cache_read_tokens": 0, "output_tokens": 999999, "content": "FULL-TRANSCRIPT-POISON"}

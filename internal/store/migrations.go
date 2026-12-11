@@ -1,0 +1,88 @@
+package store
+
+// migrations are applied in order; each entry's index+1 is its version.
+// Never edit an applied migration: append a new one instead.
+var migrations = []string{
+	// v1: initial schema
+	`
+CREATE TABLE collectors (
+	id                TEXT PRIMARY KEY,
+	name              TEXT NOT NULL DEFAULT '',
+	color             TEXT NOT NULL DEFAULT '',
+	hostname          TEXT NOT NULL DEFAULT '',
+	os                TEXT NOT NULL DEFAULT '',
+	arch              TEXT NOT NULL DEFAULT '',
+	collector_version TEXT NOT NULL DEFAULT '',
+	token_hash        TEXT NOT NULL UNIQUE,
+	approved          INTEGER NOT NULL DEFAULT 0,
+	revoked           INTEGER NOT NULL DEFAULT 0,
+	paused            INTEGER NOT NULL DEFAULT 0,
+	outbox_pending    INTEGER NOT NULL DEFAULT 0,
+	last_heartbeat_at INTEGER NOT NULL DEFAULT 0,
+	last_ingest_at    INTEGER NOT NULL DEFAULT 0,
+	last_error        TEXT NOT NULL DEFAULT '',
+	runtimes_json     TEXT NOT NULL DEFAULT '{}',
+	created_at        INTEGER NOT NULL
+);
+
+CREATE TABLE pairing_codes (
+	code       TEXT PRIMARY KEY,
+	expires_at INTEGER NOT NULL,
+	used_at    INTEGER
+);
+
+CREATE TABLE sessions (
+	collector_id     TEXT NOT NULL REFERENCES collectors(id) ON DELETE CASCADE,
+	agent            TEXT NOT NULL,
+	thread_id        TEXT NOT NULL,
+	parent_ref       TEXT NOT NULL DEFAULT '',
+	source_seq       INTEGER NOT NULL DEFAULT 0,
+	parser_version   TEXT NOT NULL DEFAULT '',
+	project          TEXT NOT NULL DEFAULT '',
+	title            TEXT NOT NULL DEFAULT '',
+	gateway          TEXT NOT NULL DEFAULT '',
+	started_at       INTEGER NOT NULL DEFAULT 0,
+	last_activity_at INTEGER NOT NULL DEFAULT 0,
+	evidence_json    TEXT NOT NULL DEFAULT '{}',
+	updated_at       INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (collector_id, agent, thread_id)
+);
+
+CREATE TABLE usage_events (
+	collector_id       TEXT NOT NULL REFERENCES collectors(id) ON DELETE CASCADE,
+	agent              TEXT NOT NULL,
+	thread_id          TEXT NOT NULL,
+	source_event_id    TEXT NOT NULL,
+	event_ts           INTEGER NOT NULL,
+	model              TEXT NOT NULL DEFAULT '',
+	input_tokens       INTEGER NOT NULL DEFAULT 0,
+	output_tokens      INTEGER NOT NULL DEFAULT 0,
+	cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+	cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+	reasoning_tokens   INTEGER NOT NULL DEFAULT 0,
+	tool_counts_json   TEXT NOT NULL DEFAULT '{}',
+	error_count        INTEGER NOT NULL DEFAULT 0,
+	snippet            TEXT NOT NULL DEFAULT '',
+	parser_version     TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (collector_id, agent, thread_id, source_event_id)
+);
+CREATE INDEX idx_usage_events_ts ON usage_events(event_ts);
+CREATE INDEX idx_usage_events_collector_ts ON usage_events(collector_id, event_ts);
+
+CREATE TABLE block_summaries (
+	block_id      TEXT PRIMARY KEY,
+	evidence_hash TEXT NOT NULL DEFAULT '',
+	llm_summary   TEXT NOT NULL DEFAULT '',
+	llm_notes     TEXT NOT NULL DEFAULT '',
+	status        TEXT NOT NULL DEFAULT 'none',
+	model         TEXT NOT NULL DEFAULT '',
+	updated_at    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE settings (
+	key        TEXT PRIMARY KEY,
+	value_json TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+`,
+}

@@ -1,0 +1,22 @@
+# Edge collector: one scan + upload pass (systemd --user oneshot).
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp agentlog-scan.service agentlog-scan.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agentlog-scan.timer
+#   loginctl enable-linger "$USER"   # keep running while logged out
+[Unit]
+Description=AgentLog edge scan (collect local agent sessions and upload)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Adjust the path if agentlog is installed elsewhere (e.g. /usr/local/bin).
+ExecStart=%h/.local/bin/agentlog scan --once
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=4min
+# Hardening (user units: limited but useful)
+NoNewPrivileges=true
+PrivateTmp=true

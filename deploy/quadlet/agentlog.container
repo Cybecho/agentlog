@@ -1,0 +1,45 @@
+# AgentLog server as a Podman Quadlet unit.
+# Install (rootful):   /etc/containers/systemd/agentlog.container
+# Install (rootless):  ~/.config/containers/systemd/agentlog.container
+# Then: systemctl [--user] daemon-reload && systemctl [--user] start agentlog
+# See deploy/quadlet/README.md for the Proxmox LXC + local registry guide.
+
+[Unit]
+Description=AgentLog central server
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=agentlog
+# Local OCI registry placeholder — replace with your own registry host.
+Image=registry.example.local:5000/agentlog-server:latest
+# Pull newer digests via podman-auto-update.timer.
+AutoUpdate=registry
+Label=io.containers.autoupdate=registry
+
+Volume=agentlog.volume:/data:Z
+PublishPort=8080:8080
+EnvironmentFile=%h/.config/agentlog/agentlog.env
+Environment=AGENTLOG_LISTEN_ADDR=:8080
+Environment=AGENTLOG_DATA_DIR=/data
+
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+User=65532
+Group=65532
+
+HealthCmd=/agentlog-server --healthcheck
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=10s
+HealthOnFailure=kill
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target default.target

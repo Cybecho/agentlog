@@ -1,0 +1,358 @@
+// Package summarizer implements the optional OpenAI-compatible asynchronous
+// work-block summarizer. When LLM settings are disabled or incomplete it
+// performs no external calls at all.
+package summarizer
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Cybecho/agentlog/internal/blocks"
+	"github.com/Cybecho/agentlog/internal/store"
+	"github.com/Cybecho/agentlog/pkg/protocol"
+)
+
+// ErrDisabled is returned when the LLM summarizer is not configured.
+var ErrDisabled = errors.New("summarizer: disabled")
+
+const (
+	defaultTimeout   = 60 * time.Second
+	maxResponseBytes = 1 << 20
+	maxBlocksPerRun  = 50
+)
+
+const defaultSystemPrompt = `당신은 개발자의 AI 에이전트 작업 일지를 작성하는 비서입니다.
+주어진 작업 블록 근거(JSON)만 사용해 한국어로 간결하게 요약하세요. 추측하지 마세요.
+반드시 다음 JSON 객체 하나만 출력하세요: {"summary":"1~2문장 요약","notes":"특이사항 또는 빈 문자열"}`
+
+// Summarizer produces LLM summaries for work blocks and caches them in the store.
+type Summarizer struct {
+	repo   store.Repository
+	engine *blocks.Engine
+	client *http.Client
+	log    *slog.Logger
+	now    func() time.Time
+
+	// pollInterval controls how often Run re-checks settings and schedule.
+	pollInterval time.Duration
+
+	mu      sync.Mutex
+	lastRun time.Time
+}
+
+// Option customizes a Summarizer.
+type Option func(*Summarizer)
+
+// WithHTTPClient sets the HTTP client used for LLM calls.
+func WithHTTPClient(c *http.Client) Option { return func(s *Summarizer) { s.client = c } }
+
+// WithLogger sets the logger.
+func WithLogger(l *slog.Logger) Option { return func(s *Summarizer) { s.log = l } }
+
+// WithPollInterval sets the scheduler's settings polling interval.
+func WithPollInterval(d time.Duration) Option { return func(s *Summarizer) { s.pollInterval = d } }
+
+// WithClock overrides the time source (tests).
+func WithClock(now func() time.Time) Option { return func(s *Summarizer) { s.now = now } }
+
+// New creates a Summarizer.
+func New(repo store.Repository, engine *blocks.Engine, opts ...Option) *Summarizer {
+	s := &Summarizer{
+		repo:         repo,
+		engine:       engine,
+		client:       &http.Client{Timeout: defaultTimeout},
+		log:          slog.Default(),
+		now:          time.Now,
+		pollInterval: time.Minute,
+	}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+// IsEnabled reports whether cfg allows external LLM calls.
+func IsEnabled(cfg protocol.LLMConfig) bool {
+	return cfg.Enabled && strings.TrimSpace(cfg.BaseURL) != "" && strings.TrimSpace(cfg.Model) != ""
+}
+
+// Result is the outcome of summarizing one block.
+type Result struct {
+	Status     string
+	LLMSummary string
+	LLMNotes   string
+}
+
+// SummarizeBlock summarizes a single block using current settings and stores
+// the result. On failure the status "failed" is stored (the rule summary is
+// unaffected) and the error is returned. Returns ErrDisabled without any
+// external call when the LLM is not configured.
+func (s *Summarizer) SummarizeBlock(ctx context.Context, b protocol.WorkBlock) (Result, error) {
+	st, err := s.repo.GetSettings(ctx)
+	if err != nil {
+		return Result{}, fmt.Errorf("summarizer: load settings: %w", err)
+	}
+	cfg := st.LLM
+	if !IsEnabled(cfg) {
+		return Result{Status: protocol.LLMStatusNone}, ErrDisabled
+	}
+	summary, notes, callErr := s.call(ctx, cfg, b)
+	rec := store.BlockSummary{
+		BlockID:      b.BlockID,
+		EvidenceHash: b.EvidenceHash,
+		Model:        cfg.Model,
+		UpdatedAt:    s.now().Unix(),
+	}
+	if callErr != nil {
+		rec.Status = protocol.LLMStatusFailed
+	} else {
+		rec.Status = protocol.LLMStatusDone
+		rec.LLMSummary, rec.LLMNotes = summary, notes
+	}
+	// Persist even if the request context was cancelled mid-call.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.repo.UpsertBlockSummary(saveCtx, rec); err != nil {
+		return Result{}, fmt.Errorf("summarizer: save: %w", err)
+	}
+	return Result{Status: rec.Status, LLMSummary: rec.LLMSummary, LLMNotes: rec.LLMNotes}, callErr
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type chatRequest struct {
+	Model       string        `json:"model"`
+	Messages    []chatMessage `json:"messages"`
+	Temperature float64       `json:"temperature"`
+}
+
+type chatResponse struct {
+	Choices []struct {
+		Message chatMessage `json:"message"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+type llmOutput struct {
+	Summary string `json:"summary"`
+	Notes   string `json:"notes"`
+}
+
+func blockEvidence(b protocol.WorkBlock, includeSnippets bool) map[string]any {
+	ev := map[string]any{
+		"agent":          b.Agent,
+		"project":        b.Project,
+		"title":          b.Title,
+		"start_ts":       b.StartTS,
+		"end_ts":         b.EndTS,
+		"duration_sec":   b.DurationSec,
+		"event_count":    b.EventCount,
+		"child_threads":  len(b.ChildThreadIDs),
+		"gateways":       b.Gateways,
+		"models":         b.Models,
+		"tokens":         b.Tokens,
+		"files_touched":  b.FilesTouched,
+		"tools":          b.Tools,
+		"errors":         b.Errors,
+		"git_branch":     b.GitBranch,
+		"rule_summary":   b.RuleSummary,
+		"anomalies":      b.Anomalies,
+		"collector_name": b.CollectorName,
+	}
+	if includeSnippets && len(b.Snippets) > 0 {
+		ev["snippets"] = b.Snippets
+	}
+	return ev
+}
+
+func (s *Summarizer) call(ctx context.Context, cfg protocol.LLMConfig, b protocol.WorkBlock) (string, string, error) {
+	evidence, err := json.Marshal(blockEvidence(b, cfg.IncludeSnippets))
+	if err != nil {
+		return "", "", err
+	}
+	system := defaultSystemPrompt
+	if p := strings.TrimSpace(cfg.CustomPrompt); p != "" {
+		system += "\n\n추가 지침:\n" + p
+	}
+	body, err := json.Marshal(chatRequest{
+		Model:       cfg.Model,
+		Temperature: 0.2,
+		Messages: []chatMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: "작업 블록 근거:\n" + string(evidence)},
+		},
+	})
+	if err != nil {
+		return "", "", err
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", "", fmt.Errorf("summarizer: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if key := strings.TrimSpace(cfg.APIKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("summarizer: request: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return "", "", fmt.Errorf("summarizer: read response: %w", err)
+	}
+	if resp.StatusCode/100 != 2 {
+		return "", "", fmt.Errorf("summarizer: http %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 200))
+	}
+	var cr chatResponse
+	if err := json.Unmarshal(raw, &cr); err != nil {
+		return "", "", fmt.Errorf("summarizer: decode response: %w", err)
+	}
+	if cr.Error != nil && cr.Error.Message != "" {
+		return "", "", fmt.Errorf("summarizer: api error: %s", cr.Error.Message)
+	}
+	if len(cr.Choices) == 0 {
+		return "", "", errors.New("summarizer: empty choices")
+	}
+	out, err := parseOutput(cr.Choices[0].Message.Content)
+	if err != nil {
+		return "", "", err
+	}
+	return out.Summary, out.Notes, nil
+}
+
+// parseOutput extracts {"summary","notes"} from model content, tolerating
+// code fences or surrounding prose.
+func parseOutput(content string) (llmOutput, error) {
+	c := strings.TrimSpace(content)
+	i, j := strings.Index(c, "{"), strings.LastIndex(c, "}")
+	if i < 0 || j <= i {
+		return llmOutput{}, errors.New("summarizer: no JSON object in model output")
+	}
+	var out llmOutput
+	if err := json.Unmarshal([]byte(c[i:j+1]), &out); err != nil {
+		return llmOutput{}, fmt.Errorf("summarizer: invalid JSON in model output: %w", err)
+	}
+	out.Summary, out.Notes = strings.TrimSpace(out.Summary), strings.TrimSpace(out.Notes)
+	if out.Summary == "" {
+		return llmOutput{}, errors.New("summarizer: empty summary")
+	}
+	return out, nil
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// scheduleInterval maps a schedule name to its run interval (0 = manual only).
+func scheduleInterval(schedule string) time.Duration {
+	switch strings.ToLower(strings.TrimSpace(schedule)) {
+	case "hourly":
+		return time.Hour
+	case "daily":
+		return 24 * time.Hour
+	default:
+		return 0
+	}
+}
+
+// Run is the background scheduler. It polls settings every pollInterval and,
+// when enabled with an hourly/daily schedule, summarizes unsummarized blocks.
+// It returns when ctx is cancelled.
+func (s *Summarizer) Run(ctx context.Context) error {
+	t := time.NewTicker(s.pollInterval)
+	defer t.Stop()
+	for {
+		if _, err := s.tick(ctx); err != nil && ctx.Err() == nil {
+			s.log.Warn("summarizer run failed", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+		}
+	}
+}
+
+// tick runs one scheduler iteration; it returns the number of blocks attempted.
+func (s *Summarizer) tick(ctx context.Context) (int, error) {
+	st, err := s.repo.GetSettings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	interval := scheduleInterval(st.LLM.Schedule)
+	if !IsEnabled(st.LLM) || interval == 0 {
+		return 0, nil
+	}
+	now := s.now()
+	s.mu.Lock()
+	due := s.lastRun.IsZero() || now.Sub(s.lastRun) >= interval
+	if due {
+		s.lastRun = now
+	}
+	s.mu.Unlock()
+	if !due {
+		return 0, nil
+	}
+	return s.RunOnce(ctx, now.Add(-interval-24*time.Hour), now)
+}
+
+// RunOnce summarizes completed blocks in [from, to) whose LLM status is none.
+// Blocks still within the idle gap of `to` are skipped as in-progress.
+func (s *Summarizer) RunOnce(ctx context.Context, from, to time.Time) (int, error) {
+	st, err := s.repo.GetSettings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !IsEnabled(st.LLM) {
+		return 0, ErrDisabled
+	}
+	resp, err := s.engine.Compute(ctx, blocks.Query{
+		FromTS: from.Unix(), ToTS: to.Unix(), IdleGapMin: st.IdleGapMinutes, Timezone: st.Timezone,
+	})
+	if err != nil {
+		return 0, err
+	}
+	gap := int64(st.IdleGapMinutes) * 60
+	if gap <= 0 {
+		gap = blocks.DefaultIdleGapMinutes * 60
+	}
+	n := 0
+	for _, b := range resp.Blocks {
+		if ctx.Err() != nil {
+			return n, ctx.Err()
+		}
+		if n >= maxBlocksPerRun {
+			break
+		}
+		if b.LLMStatus != protocol.LLMStatusNone || to.Unix()-b.EndTS < gap {
+			continue
+		}
+		n++
+		if _, err := s.SummarizeBlock(ctx, b); err != nil && ctx.Err() == nil {
+			s.log.Warn("block summary failed", "block_id", b.BlockID, "err", err)
+		}
+	}
+	return n, nil
+}

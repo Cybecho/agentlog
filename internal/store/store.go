@@ -1,0 +1,136 @@
+// Package store implements the AgentLog server persistence layer.
+//
+// The Repository interface is the only data-access surface used by the
+// service layer; SQLite (modernc.org/sqlite, WAL mode) is the default
+// implementation.
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+
+	"github.com/Cybecho/agentlog/pkg/protocol"
+)
+
+// Sentinel errors returned by Repository implementations.
+var (
+	ErrNotFound     = errors.New("store: not found")
+	ErrInvalidCode  = errors.New("store: invalid pairing code")
+	ErrCodeExpired  = errors.New("store: pairing code expired")
+	ErrCodeUsed     = errors.New("store: pairing code already used")
+	ErrDuplicateKey = errors.New("store: duplicate key")
+)
+
+// Collector is the persisted representation of an edge collector.
+type Collector struct {
+	ID               string
+	Name             string
+	Color            string
+	Hostname         string
+	OS               string
+	Arch             string
+	CollectorVersion string
+	TokenHash        string
+	Approved         bool
+	Revoked          bool
+	Paused           bool
+	OutboxPending    int
+	LastHeartbeatAt  int64
+	LastIngestAt     int64
+	LastError        string
+	Runtimes         map[string]protocol.RuntimeHealth
+	CreatedAt        int64
+}
+
+// BlockSummary is a cached LLM summary keyed by deterministic block ID.
+type BlockSummary struct {
+	BlockID      string
+	EvidenceHash string
+	LLMSummary   string
+	LLMNotes     string
+	Status       string
+	Model        string
+	UpdatedAt    int64
+}
+
+// EventFilter narrows usage event queries. Zero values mean "no filter".
+// FromTS is inclusive, ToTS is exclusive.
+type EventFilter struct {
+	FromTS      int64
+	ToTS        int64
+	CollectorID string
+	Agent       string
+}
+
+// SessionFilter narrows session queries. Zero values mean "no filter".
+type SessionFilter struct {
+	CollectorID string
+	Agent       string
+}
+
+// IngestResult reports the outcome of a single ingest batch.
+type IngestResult struct {
+	AcceptedSessions     int
+	IgnoredStaleSessions int
+	AcceptedEvents       int
+}
+
+// TokenTotal is an aggregated token counter for one (collector, agent) pair.
+type TokenTotal struct {
+	CollectorID string
+	Agent       string
+	Tokens      protocol.TokenUsage
+	EventCount  int
+}
+
+// Repository is the data-access contract of the AgentLog server.
+type Repository interface {
+	Ping(ctx context.Context) error
+	Close() error
+
+	// Collectors
+	GetCollector(ctx context.Context, id string) (Collector, error)
+	GetCollectorByTokenHash(ctx context.Context, tokenHash string) (Collector, error)
+	ListCollectors(ctx context.Context) ([]Collector, error)
+	ApproveCollector(ctx context.Context, id, name, color string) (Collector, error)
+	RevokeCollector(ctx context.Context, id string) error
+	RotateCollectorToken(ctx context.Context, id, newTokenHash string) error
+	DeleteCollector(ctx context.Context, id string) error
+
+	// Pairing
+	CreatePairingCode(ctx context.Context, code string, expiresAt int64) error
+	// RegisterCollectorWithCode atomically consumes a pairing code (one-time,
+	// not expired at now) and inserts the collector.
+	RegisterCollectorWithCode(ctx context.Context, code string, now int64, c Collector) error
+
+	// Ingest
+	// Ingest applies heartbeat, sessions and events of one batch in a single
+	// transaction. CollectorID fields are forced to collectorID.
+	Ingest(ctx context.Context, collectorID string, hb *protocol.HeartbeatPayload, sessions []protocol.SessionMeta, events []protocol.UsageEvent, now int64) (IngestResult, error)
+	UpsertSessions(ctx context.Context, collectorID string, sessions []protocol.SessionMeta) (accepted, stale int, err error)
+	UpsertEvents(ctx context.Context, collectorID string, events []protocol.UsageEvent) (int, error)
+
+	// Queries
+	ListSessions(ctx context.Context, f SessionFilter) ([]protocol.SessionMeta, error)
+	ListEvents(ctx context.Context, f EventFilter) ([]protocol.UsageEvent, error)
+	TokenTotals(ctx context.Context, f EventFilter) ([]TokenTotal, error)
+
+	// Block summaries
+	GetBlockSummaries(ctx context.Context, blockIDs []string) (map[string]BlockSummary, error)
+	UpsertBlockSummary(ctx context.Context, s BlockSummary) error
+
+	// Settings
+	GetSettings(ctx context.Context) (protocol.ServerSettings, error)
+	SaveSettings(ctx context.Context, s protocol.ServerSettings) error
+
+	// Maintenance
+	BackupTo(ctx context.Context, dstPath string) error
+}
+
+// HashToken returns the SHA-256 hex digest of a bearer token.
+func HashToken(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:])
+}
