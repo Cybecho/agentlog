@@ -86,7 +86,7 @@ func TestIndexRendersShell(t *testing.T) {
 
 	// Primary navigation order, with the calendar as the first (landing) entry.
 	last := -1
-	for _, tab := range []string{"calendar", "journal", "analytics", "devices", "settings"} {
+	for _, tab := range []string{"calendar", "journal", "timeline", "projects", "analytics", "devices", "settings"} {
 		i := strings.Index(index, `data-tab="`+tab+`"`)
 		if i <= last {
 			t.Errorf("nav tab %q missing or out of order", tab)
@@ -127,7 +127,7 @@ func TestScriptBindingsResolve(t *testing.T) {
 		}
 	}
 
-	for _, tab := range []string{"calendar", "journal", "analytics", "devices", "settings"} {
+	for _, tab := range []string{"calendar", "journal", "timeline", "projects", "analytics", "devices", "settings"} {
 		if ids["view-"+tab] != 1 {
 			t.Errorf("missing view container for tab %q", tab)
 		}
@@ -202,6 +202,36 @@ func TestJournalAndDetailDrawer(t *testing.T) {
 		`도구 사용 내역`, `수정한 파일`, `토큰 세부 내역`,
 		`['input', 'output', 'cache_read', 'cache_write', 'reasoning']`,
 	)
+}
+
+func TestTimelineGantt(t *testing.T) {
+	assertContains(t, "index.html", asset(t, "/"),
+		`href="/timeline"`, `data-tab="timeline"`, `id="view-timeline"`, `id="timeline-gantt"`, `id="tl-kpis"`,
+		`data-range="day" aria-pressed="true"`, `data-range="week"`, `data-range="month"`,
+		`data-tl-mode="infra" aria-pressed="true"`, `data-tl-mode="project"`,
+		`data-color="agent"`, `data-color="project"`, `id="tl-active-only" type="checkbox">`, `id="tl-split" type="checkbox">`,
+		`id="tl-collector"`, `id="tl-agent"`, `id="tl-q"`,
+	)
+	assertContains(t, "app.js", asset(t, "/app.js"),
+		`'/views/timeline'`, `merge_projects`, `tlRange: 'day'`, `infra_lanes`, `project_lanes`,
+		`gantt-bar`, `gantt-now`, `gantt-link`, `packLanes`, `openBlock(b.block_id)`, `collector_ip`,
+		`'활성 인프라'`, `jumpToProject`, `view === 'timeline'`,
+	)
+	assertContains(t, "app.css", asset(t, "/app.css"), `--gantt-head: 240px`, `position: sticky; left: 0`, `.gantt-bar`)
+}
+
+func TestProjectFolderExplorer(t *testing.T) {
+	assertContains(t, "index.html", asset(t, "/"),
+		`href="/projects"`, `data-tab="projects"`, `id="view-projects"`, `id="proj-kpis"`,
+		`id="project-list"`, `id="folder-panel"`, `id="folder-tree"`, `id="project-blocks"`,
+		`data-span="1"`, `data-span="30"`, `data-span="90"`, `data-merge="true" aria-pressed="true"`, `data-merge="false"`,
+		`id="proj-collector"`, `id="proj-agent"`, `id="proj-q"`, `프로젝트, 폴더 경로 검색…`,
+	)
+	assertContains(t, "app.js", asset(t, "/app.js"),
+		`'/views/projects'`, `merge_projects`, `projDays: 30`, `folder_tree`, `top_folders`, `agent_sec`,
+		`'chevron_right'`, `'expand_more'`, `'탐지된 폴더 수'`, `' · 필터 해제'`, `view === 'projects'`,
+	)
+	assertContains(t, "app.css", asset(t, "/app.css"), `minmax(0, 1.15fr) minmax(0, 1fr)`, `.proj-card`)
 }
 
 func TestAnalyticsAndLogs(t *testing.T) {
@@ -319,7 +349,7 @@ func TestPasswordChangeSection(t *testing.T) {
 
 func TestSPAFallback(t *testing.T) {
 	h := NewHandler()
-	for _, p := range []string{"/calendar", "/journal", "/analytics", "/dashboard", "/devices/abc"} {
+	for _, p := range []string{"/calendar", "/journal", "/timeline", "/projects", "/analytics", "/dashboard", "/devices/abc"} {
 		rec := do(t, h, http.MethodGet, p)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: status = %d, want 200", p, rec.Code)

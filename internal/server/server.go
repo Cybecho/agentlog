@@ -116,6 +116,8 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/dashboard", s.requireAdmin(s.handleDashboard))
 	m.HandleFunc("GET /api/v1/blocks", s.requireAdmin(s.handleBlocks))
 	m.HandleFunc("GET /api/v1/journal", s.requireAdmin(s.handleJournal))
+	m.HandleFunc("GET /api/v1/views/timeline", s.requireAdmin(s.handleTimelineView))
+	m.HandleFunc("GET /api/v1/views/projects", s.requireAdmin(s.handleProjectsView))
 	m.HandleFunc("GET /api/v1/export", s.requireAdmin(s.handleExport))
 	m.HandleFunc("POST /api/v1/blocks/{block_id}/resummarize", s.requireAdmin(s.handleResummarize))
 

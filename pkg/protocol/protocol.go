@@ -425,6 +425,124 @@ type LogsResponse struct {
 	Entries       []LogEntry     `json:"entries"`
 }
 
+// InfraRef identifies an infrastructure collector with its display metadata.
+type InfraRef struct {
+	CollectorID    string `json:"collector_id"`
+	CollectorName  string `json:"collector_name"`
+	CollectorColor string `json:"collector_color"`
+	CollectorIP    string `json:"collector_ip,omitempty"`
+	OS             string `json:"os,omitempty"`
+	Status         string `json:"status,omitempty"`
+}
+
+// FolderStat summarizes activity inside a single directory path.
+type FolderStat struct {
+	Path       string     `json:"path"`
+	Blocks     int        `json:"blocks"`
+	Files      int        `json:"files"`
+	ActiveSec  int64      `json:"active_sec"`
+	Tokens     int64      `json:"tokens"`
+	Collectors []InfraRef `json:"collectors,omitempty"`
+	Agents     []string   `json:"agents,omitempty"`
+}
+
+// FolderNode is a recursive directory tree node for the Folder Explorer view.
+type FolderNode struct {
+	Path       string       `json:"path"`
+	Name       string       `json:"name"`
+	Depth      int          `json:"depth"`
+	Blocks     int          `json:"blocks"`
+	Files      int          `json:"files"`
+	ActiveSec  int64        `json:"active_sec"`
+	Tokens     int64        `json:"tokens"`
+	Collectors []InfraRef   `json:"collectors,omitempty"`
+	Agents     []string     `json:"agents,omitempty"`
+	Children   []FolderNode `json:"children,omitempty"`
+}
+
+// InfraTimelineLane represents one infrastructure machine row on the Infra Gantt chart.
+type InfraTimelineLane struct {
+	CollectorID    string      `json:"collector_id"`
+	CollectorName  string      `json:"collector_name"`
+	CollectorColor string      `json:"collector_color"`
+	CollectorIP    string      `json:"collector_ip,omitempty"`
+	Hostname       string      `json:"hostname,omitempty"`
+	OS             string      `json:"os,omitempty"`
+	Arch           string      `json:"arch,omitempty"`
+	Status         string      `json:"status"`
+	TotalActiveSec int64       `json:"total_active_sec"`
+	TotalTokens    TokenUsage  `json:"total_tokens"`
+	BlockCount     int         `json:"block_count"`
+	ParallelPeak   int         `json:"parallel_peak"`
+	Agents         []string    `json:"agents,omitempty"`
+	Projects       []string    `json:"projects,omitempty"`
+	Blocks         []WorkBlock `json:"blocks"`
+}
+
+// ProjectTimelineLane represents one project row on the Project Continuity Gantt chart.
+type ProjectTimelineLane struct {
+	Key            string           `json:"key"`
+	Project        string           `json:"project"`
+	Collectors     []InfraRef       `json:"collectors,omitempty"`
+	Agents         []string         `json:"agents,omitempty"`
+	AgentSec       map[string]int64 `json:"agent_sec,omitempty"`
+	TotalActiveSec int64            `json:"total_active_sec"`
+	TotalTokens    TokenUsage       `json:"total_tokens"`
+	CacheHitRate   float64          `json:"cache_hit_rate"`
+	Errors         int              `json:"errors"`
+	BlockCount     int              `json:"block_count"`
+	FirstTS        int64            `json:"first_ts"`
+	LastTS         int64            `json:"last_ts"`
+	TopFolders     []FolderStat     `json:"top_folders,omitempty"`
+	Blocks         []WorkBlock      `json:"blocks"`
+}
+
+// TimelineResponse is returned by GET /api/v1/views/timeline for Infra & Project Gantt charts.
+type TimelineResponse struct {
+	FromTS         int64                 `json:"from_ts"`
+	ToTS           int64                 `json:"to_ts"`
+	Timezone       string                `json:"timezone"`
+	IdleGapMin     int                   `json:"idle_gap_minutes"`
+	MergeProjects  bool                  `json:"merge_projects"`
+	TotalBlocks    int                   `json:"total_blocks"`
+	TotalActiveSec int64                 `json:"total_active_sec"`
+	TotalTokens    TokenUsage            `json:"total_tokens"`
+	InfraLanes     []InfraTimelineLane   `json:"infra_lanes"`
+	ProjectLanes   []ProjectTimelineLane `json:"project_lanes"`
+}
+
+// ProjectSummary aggregates continuity, infrastructure presence, and folder hotspots for one project.
+type ProjectSummary struct {
+	Key            string           `json:"key"`
+	Project        string           `json:"project"`
+	Collectors     []InfraRef       `json:"collectors,omitempty"`
+	Agents         []string         `json:"agents,omitempty"`
+	AgentSec       map[string]int64 `json:"agent_sec,omitempty"`
+	TotalActiveSec int64            `json:"total_active_sec"`
+	TotalTokens    TokenUsage       `json:"total_tokens"`
+	CacheHitRate   float64          `json:"cache_hit_rate"`
+	ToolCalls      int              `json:"tool_calls"`
+	Errors         int              `json:"errors"`
+	BlockCount     int              `json:"block_count"`
+	FirstTS        int64            `json:"first_ts"`
+	LastTS         int64            `json:"last_ts"`
+	TopFolders     []FolderStat     `json:"top_folders,omitempty"`
+	Blocks         []WorkBlock      `json:"blocks"`
+}
+
+// ProjectsExplorerResponse is returned by GET /api/v1/views/projects for the Project & Folder Explorer view.
+type ProjectsExplorerResponse struct {
+	FromTS         int64            `json:"from_ts"`
+	ToTS           int64            `json:"to_ts"`
+	Timezone       string           `json:"timezone"`
+	MergeProjects  bool             `json:"merge_projects"`
+	TotalBlocks    int              `json:"total_blocks"`
+	TotalActiveSec int64            `json:"total_active_sec"`
+	TotalTokens    TokenUsage       `json:"total_tokens"`
+	Projects       []ProjectSummary `json:"projects"`
+	FolderTree     []FolderNode     `json:"folder_tree"`
+}
+
 // LLMConfig configures the optional OpenAI-compatible async summarizer.
 type LLMConfig struct {
 	Enabled         bool   `json:"enabled"`

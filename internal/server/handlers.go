@@ -405,3 +405,26 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSONBody(w, r, http.StatusOK, b)
 }
+
+func viewParamsFrom(r *http.Request) viewParams {
+	q := r.URL.Query()
+	return viewParams{blocksParams: paramsFrom(r), Date: q.Get("date"), Days: q.Get("days"), Merge: q.Get("merge_projects")}
+}
+
+func (s *Server) handleTimelineView(w http.ResponseWriter, r *http.Request) {
+	b, err := s.svc.viewJSON(r.Context(), viewTimeline, viewParamsFrom(r))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSONBody(w, r, http.StatusOK, b)
+}
+
+func (s *Server) handleProjectsView(w http.ResponseWriter, r *http.Request) {
+	b, err := s.svc.viewJSON(r.Context(), viewProjects, viewParamsFrom(r))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSONBody(w, r, http.StatusOK, b)
+}

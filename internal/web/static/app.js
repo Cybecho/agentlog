@@ -39,7 +39,7 @@
   var CACHE_TTL_DATA = 30000;
   var CACHE_MAX_ENTRIES = 80;
 
-  var TABS = ['calendar', 'journal', 'analytics', 'devices', 'settings'];
+  var TABS = ['calendar', 'journal', 'timeline', 'projects', 'analytics', 'devices', 'settings'];
 
   var state = {
     tab: 'calendar',
@@ -54,6 +54,22 @@
     agentsOff: {},       // calendar agent families toggled off (client-side filter)
     weekScrolled: '',
     journal: null,
+    tlRange: 'day',      // day | week | month
+    tlMode: 'infra',     // infra | project
+    tlColor: 'agent',    // agent | project
+    tlData: null,
+    tlDataKey: '',
+    tlSeq: 0,
+    projDays: 30,
+    projOffset: 0,
+    projMerge: true,
+    projFilter: '',      // exact project name sent as ?project=
+    projSel: '',         // selected project key
+    folderSel: '',       // selected folder path
+    folderOpen: {},
+    projData: null,
+    projDataKey: '',
+    projSeq: 0,
     metrics: null,
     metricDays: 14,
     metricOffset: 0,
@@ -490,6 +506,8 @@
     renderHeader();
     renderMiniCalendar();
     if (tab === 'calendar') ensureCollectors().then(loadCalendar);
+    else if (tab === 'timeline') ensureCollectors().then(function () { loadTimeline(); });
+    else if (tab === 'projects') ensureCollectors().then(function () { loadProjects(); });
     else if (tab === 'journal') { loadActivity(); ensureCollectors().then(function () { loadJournal(); }); }
     else if (tab === 'analytics') ensureCollectors().then(function () { if (logsVisible()) loadLogs(); else loadMetrics(); });
     else if (tab === 'devices') loadDevices();
@@ -499,23 +517,33 @@
 
   function renderHeader() {
     var tab = state.tab;
-    var dated = tab === 'calendar' || tab === 'journal' || tab === 'analytics';
+    var gantt = tab === 'timeline', explorer = tab === 'projects';
+    var dated = tab === 'calendar' || tab === 'journal' || tab === 'analytics' || gantt || explorer;
     var title = '설정';
     if (tab === 'calendar') title = state.calView === 'month' ? monthLabel(state.date) : weekLabel(state.date);
     else if (tab === 'journal') title = dayLabel(state.date);
     else if (tab === 'analytics') {
       var r = metricRange();
       title = '통계 및 BI · ' + (state.metricOffset ? mmdd(r.from) + ' – ' + mmdd(r.to) : '최근 ' + state.metricDays + '일');
+    } else if (gantt) {
+      title = (state.tlMode === 'infra' ? '인프라 간트 · ' : '프로젝트 간트 · ') +
+        (state.tlRange === 'day' ? dayLabel(state.date) : state.tlRange === 'week' ? weekLabel(state.date) : monthLabel(state.date));
+    } else if (explorer) {
+      var pr = projRange();
+      title = '프로젝트 · 폴더 · ' + (state.projDays === 1 ? dayLabel(pr.to) : state.projOffset ? mmdd(pr.from) + ' – ' + mmdd(pr.to) : '최근 ' + state.projDays + '일');
     } else if (tab === 'devices') title = '기기 및 페어링';
     $('#page-title').textContent = title;
     document.title = 'AgentLog';
     $('#period-nav').hidden = !dated;
     $('#nav-today').hidden = !dated;
-    $('#view-switcher').hidden = !dated;
+    $('#view-switcher').hidden = !dated || gantt || explorer;
+    $('#tl-range-switcher').hidden = !gantt;
     $('#header-export').hidden = !dated;
+    $all('#tl-range-switcher button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.range === state.tlRange)); });
     var view = currentView();
     $all('#view-switcher button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.view === view)); });
-    var unit = tab === 'calendar' ? (state.calView === 'month' ? '달' : '주') : tab === 'journal' ? '날짜' : '기간';
+    var unit = tab === 'calendar' ? (state.calView === 'month' ? '달' : '주') : tab === 'journal' ? '날짜'
+      : gantt ? { day: '날짜', week: '주', month: '달' }[state.tlRange] : '기간';
     $('#nav-prev').setAttribute('aria-label', '이전 ' + unit);
     $('#nav-next').setAttribute('aria-label', '다음 ' + unit);
   }
@@ -536,6 +564,12 @@
     } else if (state.tab === 'journal') {
       selectDate(shiftISO(state.date, n));
       loadTab('journal');
+    } else if (state.tab === 'timeline') {
+      selectDate(state.tlRange === 'month' ? shiftMonth(state.date, n) : shiftISO(state.date, state.tlRange === 'week' ? n * 7 : n));
+      loadTab('timeline');
+    } else if (state.tab === 'projects') {
+      state.projOffset = Math.min(0, state.projOffset + n);
+      loadTab('projects');
     } else if (state.tab === 'analytics') {
       state.metricOffset = Math.min(0, state.metricOffset + n);
       renderHeader();
@@ -545,6 +579,7 @@
   function goToday() {
     selectDate(todayISO());
     state.metricOffset = 0;
+    state.projOffset = 0;
     state.weekScrolled = '';
     loadTab(state.tab);
   }
@@ -676,7 +711,7 @@
   }
   function fillCollectorSelects() {
     var cols = activeCollectors();
-    ['#cal-collector', '#j-collector', '#metric-collector', '#exp-collector'].forEach(function (sel) {
+    ['#cal-collector', '#j-collector', '#tl-collector', '#proj-collector', '#metric-collector', '#exp-collector'].forEach(function (sel) {
       var s = $(sel);
       var cur = s.value;
       clear(s).appendChild(h('option', { value: '' }, '모든 기기 (' + cols.length + ')'));
@@ -686,7 +721,7 @@
     });
   }
   function fillAgentSelects() {
-    ['#j-agent', '#metric-agent', '#exp-agent'].forEach(function (sel) {
+    ['#j-agent', '#tl-agent', '#proj-agent', '#metric-agent', '#exp-agent'].forEach(function (sel) {
       var s = $(sel);
       clear(s).appendChild(h('option', { value: '' }, '모든 에이전트'));
       AGENT_OPTIONS.forEach(function (a) { s.appendChild(h('option', { value: a[0] }, a[1])); });
@@ -1130,6 +1165,7 @@
     api('POST', '/blocks/' + encodeURIComponent(b.block_id) + '/resummarize' + qs({ idle_gap: gap })).then(function (res) {
       invalidateCache('/blocks');
       invalidateCache('/journal');
+      invalidateCache('/views');
       var nb = (res && res.block) || b;
       if (nb === b && res) { b.llm_status = res.status || 'pending'; if (res.llm_summary) b.llm_summary = res.llm_summary; }
       state.blockIndex[nb.block_id] = nb;
@@ -1137,6 +1173,8 @@
       toast(res && res.error ? res.error : '재요약을 요청했습니다', !!(res && res.error));
       if (state.tab === 'journal') loadJournal();
       else if (state.tab === 'calendar') loadCalendar();
+      else if (state.tab === 'timeline') loadTimeline();
+      else if (state.tab === 'projects') loadProjects();
     }).catch(function (e) {
       btn.disabled = false;
       toast('재요약 실패: ' + e.message, true);
@@ -1449,6 +1487,16 @@
     } else if (view === 'analytics') {
       var r = metricRange();
       openExportModal({ from: r.from, to: r.to, collector: $('#metric-collector').value, agent: $('#metric-agent').value });
+    } else if (view === 'timeline') {
+      var tr = tlRange();
+      openExportModal({ from: tr.from, to: tr.to, collector: $('#tl-collector').value, agent: $('#tl-agent').value, q: $('#tl-q').value.trim() });
+    } else if (view === 'projects') {
+      var pr = projRange();
+      var sel = selectedProject();
+      openExportModal({
+        from: pr.from, to: pr.to, collector: $('#proj-collector').value, agent: $('#proj-agent').value,
+        project: state.projFilter || (sel && sel.project) || '', q: $('#proj-q').value.trim()
+      });
     } else {
       openExportModal({ preset: '7d' });
     }
@@ -1470,6 +1518,576 @@
     };
     var params = fmt === 'csv' ? Object.assign({ format: 'csv' }, base) : Object.assign({ format: 'xlsx' }, base);
     return downloadExport(params, triggerBtn);
+  }
+
+  // ---------------------------------------------------------------- multi-view shared
+  /** Collector colour square, custom name and IP: which machine did the work. */
+  function infraPill(ref) {
+    var name = ref.collector_name || ref.collector_id || '-';
+    return h('span', { class: 'infra-pill', style: { '--infra': collectorColor(ref.collector_color) }, title: ref.collector_ip ? name + ' · ' + ref.collector_ip : name },
+      h('span', { class: 'square', 'aria-hidden': 'true' }),
+      h('span', { class: 'truncate' }, name),
+      ref.collector_ip ? h('span', { class: 'ip' }, ref.collector_ip) : null);
+  }
+  function infraTitle(ref) {
+    var name = ref.collector_name || ref.collector_id || '-';
+    return ref.collector_ip ? name + ' (' + ref.collector_ip + ')' : name;
+  }
+  function agentDots(agents) {
+    var fams = uniq(asArray(agents).map(famOf));
+    return h('span', { class: 'dot-set', role: 'img', 'aria-label': fams.map(famLabel).join(', '), title: fams.map(famLabel).join(', ') },
+      fams.map(function (f) { return h('span', { class: 'dot dot-sm ag-' + f }); }));
+  }
+  function projectName(name) { return name || '(미지정)'; }
+  /** Deterministic colour so one project looks the same in every row and reload. */
+  function projectColor(name) {
+    var s = String(name || ''), n = 0;
+    for (var i = 0; i < s.length; i++) n = (n * 31 + s.charCodeAt(i)) >>> 0;
+    return INFRA_PALETTE[n % INFRA_PALETTE.length];
+  }
+  function uniqueBlocks(lanes) {
+    var seen = {}, out = [];
+    asArray(lanes).forEach(function (lane) {
+      asArray(lane.blocks).forEach(function (b) {
+        if (seen[b.block_id]) return;
+        seen[b.block_id] = true;
+        out.push(b);
+      });
+    });
+    return out;
+  }
+  /** Keeps the slide-over working for every block a view returned. */
+  function indexViewBlocks(list) {
+    var full = [], lean = [];
+    list.forEach(function (b) { (b.rule_summary || b.tools || b.files_touched ? full : lean).push(b); });
+    indexBlocks(full, false);
+    indexBlocks(lean, true);
+  }
+  /** Fetches a view response; never leaves another period's data under a new heading. */
+  function loadView(opts) {
+    var seq = ++state[opts.seqKey];
+    function stale() { return seq !== state[opts.seqKey]; }
+    function apply(r) {
+      if (stale()) return;
+      state[opts.dataKey] = r || {};
+      state[opts.dataKey + 'Key'] = opts.rangeKey;
+      opts.render();
+    }
+    if (state[opts.dataKey + 'Key'] !== opts.rangeKey) {
+      state[opts.dataKey] = null;
+      opts.render();
+    }
+    if (opts.force !== true && !cacheGet(opts.path, CACHE_TTL_DATA)) opts.root.style.setProperty('opacity', '.5');
+    return cachedGet(opts.path, CACHE_TTL_DATA, {
+      force: opts.force === true,
+      onRefresh: function (fresh) { if (state.tab === opts.tab) apply(fresh); }
+    }).then(apply).catch(function (e) {
+      if (stale()) return;
+      state[opts.dataKey] = null;
+      state[opts.dataKey + 'Key'] = '';
+      opts.fail(e);
+      if (!isAuthError(e)) toast('조회 실패: ' + e.message, true);
+    }).then(function () { if (!stale()) opts.root.style.removeProperty('opacity'); });
+  }
+
+  // ---------------------------------------------------------------- timeline (Gantt)
+  var GANTT_MIN_TRACK = { day: 960, week: 1050, month: 1120 };
+  var GANTT_LANE_PX = 36; // 32px bar + 4px gap
+  var GANTT_MIN_BAR_PX = 10;
+
+  function tlRange() {
+    if (state.tlRange === 'month') return { from: monthStart(state.date), to: monthEnd(state.date) };
+    if (state.tlRange === 'week') { var from = weekStart(state.date); return { from: from, to: shiftISO(from, 6) }; }
+    return { from: state.date, to: state.date };
+  }
+
+  function loadTimeline(force) {
+    var range = tlRange();
+    var params = {
+      collector: $('#tl-collector').value,
+      agent: $('#tl-agent').value,
+      q: $('#tl-q').value.trim(),
+      merge_projects: String(!$('#tl-split').checked)
+    };
+    if (state.tlRange === 'day') params.date = range.from;
+    else { params.from = range.from; params.to = range.to; }
+    return loadView({
+      tab: 'timeline', seqKey: 'tlSeq', dataKey: 'tlData', rangeKey: state.tlRange + ':' + range.from,
+      path: '/views/timeline' + qs(params), root: $('#timeline-gantt'), force: force, render: renderTimeline,
+      fail: function (e) {
+        clear($('#tl-kpis'));
+        clear($('#timeline-gantt')).appendChild(empty('타임라인을 불러오지 못했습니다: ' + e.message));
+      }
+    });
+  }
+
+  function syncTimelineControls() {
+    var infra = state.tlMode === 'infra';
+    $all('#tl-mode button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.tlMode === state.tlMode)); });
+    $all('#tl-color button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.color === state.tlColor)); });
+    $('#tl-color').hidden = !infra;
+    $('#tl-active-wrap').hidden = !infra;
+    $('#tl-split-wrap').hidden = infra;
+  }
+
+  function renderTimeline() {
+    syncTimelineControls();
+    var data = state.tlData;
+    var box = $('#timeline-gantt');
+    var keepLeft = box.scrollLeft;
+    clear(box);
+    var legend = clear($('#tl-legend'));
+    legend.hidden = true;
+    if (!data) {
+      clear($('#tl-kpis'));
+      box.appendChild(h('p', { class: 'gantt-loading muted' }, '불러오는 중…'));
+      return;
+    }
+    var infraLanes = asArray(data.infra_lanes), projectLanes = asArray(data.project_lanes);
+    var blocks = uniqueBlocks(infraLanes.concat(projectLanes));
+    indexViewBlocks(blocks);
+    if (state.tab === 'timeline') legendFromBlocks(blocks, '타임라인 기간');
+    renderTimelineKpis(data, infraLanes);
+
+    var infra = state.tlMode === 'infra';
+    var lanes = infra ? infraLanes : projectLanes;
+    if (infra && $('#tl-active-only').checked) lanes = lanes.filter(function (l) { return l.block_count > 0; });
+    if (!lanes.length) {
+      box.appendChild(empty(infra ? '표시할 기기가 없습니다.' : '이 기간의 프로젝트 기록이 없습니다.'));
+      return;
+    }
+    if (infra && state.tlColor === 'project') {
+      legend.hidden = false;
+      uniq(blocks.map(function (b) { return projectName(b.project); })).sort().forEach(function (name) {
+        legend.appendChild(h('span', { class: 'infra-pill', style: { '--infra': projectColor(name) } },
+          h('span', { class: 'square', 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, name)));
+      });
+    }
+
+    var from = data.from_ts, span = Math.max(1, data.to_ts - data.from_ts);
+    var minTrack = GANTT_MIN_TRACK[state.tlRange];
+    var headPx = window.innerWidth < 768 ? 160 : 240;
+    var trackPx = Math.max(minTrack, box.clientWidth - headPx);
+    var geo = { from: from, to: from + span, span: span, minSec: span * GANTT_MIN_BAR_PX / trackPx };
+    var axis = ganttAxis(geo);
+    var canvas = h('div', { class: 'gantt-canvas', style: { '--track-min': minTrack + 'px' } },
+      h('div', { class: 'gantt-ruler' },
+        h('div', { class: 'gantt-corner' }, infra ? '인프라 노드' : '프로젝트'),
+        h('div', { class: 'gantt-scale' }, axis.labels)),
+      h('div', { class: 'gantt-body' },
+        h('div', { class: 'gantt-grid', 'aria-hidden': 'true' }, axis.grid),
+        lanes.map(function (lane) { return infra ? infraRow(lane, geo) : projectRow(lane, geo); })));
+    box.appendChild(canvas);
+    box.scrollLeft = keepLeft;
+  }
+
+  function renderTimelineKpis(data, infraLanes) {
+    var box = clear($('#tl-kpis'));
+    var t = data.total_tokens || {};
+    var active = infraLanes.filter(function (l) { return l.block_count > 0; }).length;
+    var peak = Math.max.apply(null, [0].concat(infraLanes.map(function (l) { return l.parallel_peak || 0; })));
+    box.appendChild(kpiCard('총 활성 시간', 'schedule', '', [kpiValue(fmtDur(data.total_active_sec))]));
+    box.appendChild(kpiCard('작업 블록', 'view_timeline', '', [kpiValue(fmtCount(data.total_blocks) + '개'), mono('유휴 간격 ' + (data.idle_gap_minutes || 15) + '분')]));
+    box.appendChild(kpiCard('활성 인프라', 'dns', '', [kpiValue(active + ' / ' + infraLanes.length + ' 노드'), mono('최대 병렬 ' + peak + 'x', 'accent-hermes')]));
+    box.appendChild(kpiCard('총 토큰', 'token', '', [kpiValue(fmtNum(totalTokens(t))), mono('일반 ' + fmtNum(nonCache(t)) + ' / 캐시 ' + fmtNum(t.cache_read))]));
+  }
+
+  /** Time ruler labels plus the shared gridline layer for the current window. */
+  function ganttAxis(geo) {
+    var labels = [], grid = [];
+    var today = todayISO();
+    function at(f) { return (f * 100) + '%'; }
+    function line(f, cls) { grid.push(h('span', { class: 'gantt-line ' + (cls || ''), style: { left: at(f) } })); }
+    if (state.tlRange === 'day') {
+      for (var hr = 0; hr <= 24; hr += 2) {
+        labels.push(h('span', { class: 'gantt-tick' + (hr === 0 ? ' first' : hr === 24 ? ' last' : ''), style: { left: at(hr / 24) } }, pad2(hr) + ':00'));
+        line(hr / 24);
+      }
+    } else {
+      var range = tlRange();
+      var days = isoDiffDays(range.from, range.to) + 1;
+      var week = state.tlRange === 'week';
+      for (var i = 0; i < days; i++) {
+        var iso = shiftISO(range.from, i), wd = weekdayOf(iso);
+        var mark = (iso === today ? ' today' : '') + (wd === 0 || wd === 6 ? ' weekend' : '');
+        labels.push(h('button', {
+          class: 'gantt-day' + mark, type: 'button', title: dayLabel(iso) + ' 일간 보기',
+          style: { left: at(i / days), width: at(1 / days) }, onclick: openGanttDay(iso)
+        }, week ? WEEKDAYS[wd] + ' ' + mmdd(iso) : String(Number(iso.slice(8)))));
+        if (iso === today || (!week && (wd === 0 || wd === 6))) {
+          grid.push(h('span', { class: 'gantt-shade' + (iso === today ? ' today' : ''), style: { left: at(i / days), width: at(1 / days) } }));
+        }
+        line(i / days);
+        if (week) line((i + 0.5) / days, 'mid');
+      }
+    }
+    var now = Date.now() / 1000;
+    if (now >= geo.from && now < geo.to) {
+      grid.push(h('span', { class: 'gantt-now', title: '현재 시각 ' + fmtTime(now), style: { left: at((now - geo.from) / geo.span) } }));
+    }
+    return { labels: labels, grid: grid };
+  }
+  function openGanttDay(iso) {
+    return function () { selectDate(iso); state.tlRange = 'day'; loadTab('timeline'); };
+  }
+
+  /** Greedy sub-track assignment so parallel blocks never overlap. */
+  function packLanes(blocks, geo) {
+    var ends = [];
+    var items = asArray(blocks).filter(function (b) {
+      return b.start_ts < geo.to && Math.max(b.end_ts, b.start_ts + 1) > geo.from;
+    }).sort(function (a, b) { return a.start_ts - b.start_ts || b.end_ts - a.end_ts; }).map(function (b) {
+      var start = Math.max(b.start_ts, geo.from), end = Math.min(Math.max(b.end_ts, start), geo.to);
+      var visStart = Math.min(start, geo.to - geo.minSec);
+      var lane = 0;
+      while (lane < ends.length && ends[lane] > visStart) lane++;
+      ends[lane] = Math.max(end, visStart + geo.minSec);
+      return { block: b, start: start, end: end, lane: lane };
+    });
+    return { items: items, lanes: ends.length };
+  }
+
+  function ganttBar(item, geo, project) {
+    var b = item.block;
+    var title = b.title || '';
+    var label = (project ? agentLabel(b.agent) : projectName(b.project)) + (title ? ' · ' + title : project ? '' : ' · ' + agentLabel(b.agent));
+    var tip = [
+      infraTitle(b), agentLabel(b.agent), projectName(b.project), title || '(제목 없음)',
+      fmtDateTime(b.start_ts) + ' – ' + fmtDateTime(b.end_ts) + ' (' + fmtDur(b.duration_sec) + ')',
+      fmtNum(totalTokens(b.tokens)) + ' tokens',
+      hasAnomaly(b) ? '이상 징후: ' + anomalyText(b) : ''
+    ].filter(Boolean).join('\n');
+    var byProject = !project && state.tlColor === 'project';
+    var style = {
+      left: 'min(' + ((item.start - geo.from) / geo.span * 100) + '%, calc(100% - ' + GANTT_MIN_BAR_PX + 'px))',
+      width: ((item.end - item.start) / geo.span * 100) + '%',
+      top: (8 + item.lane * GANTT_LANE_PX) + 'px'
+    };
+    if (byProject) style['--proj'] = projectColor(projectName(b.project));
+    return h('button', {
+      class: 'gantt-bar ' + (byProject ? 'by-project' : agClass(b.agent)), type: 'button', title: tip, 'aria-label': tip,
+      style: style, onclick: function () { openBlock(b.block_id); }
+    },
+      project ? h('span', { class: 'infra-dot', style: { '--infra': collectorColor(b.collector_color) }, 'aria-hidden': 'true' }) : null,
+      h('span', { class: 'truncate' }, label),
+      hasAnomaly(b) ? h('span', { class: 'dot dot-sm dot-error', 'aria-hidden': 'true' }) : null);
+  }
+
+  function ganttTrack(blocks, geo, project, extra) {
+    var packed = packLanes(blocks, geo);
+    var height = Math.max(56, 12 + packed.lanes * GANTT_LANE_PX);
+    return h('div', { class: 'gantt-track', style: { height: height + 'px' } },
+      extra || null,
+      packed.items.length
+        ? packed.items.map(function (item) { return ganttBar(item, geo, project); })
+        : h('span', { class: 'gantt-idle' }, '기록 없음'));
+  }
+
+  function infraRow(lane, geo) {
+    var s = STATUS[lane.status] || STATUS.offline;
+    var name = lane.collector_name || lane.hostname || lane.collector_id;
+    var platform = [osLabel(lane.os), lane.arch].filter(Boolean).join('/');
+    return h('div', { class: 'gantt-row' + (lane.block_count ? '' : ' idle'), style: { '--infra': collectorColor(lane.collector_color) } },
+      h('div', { class: 'gantt-head infra' },
+        h('div', { class: 'row gap-sm min0' },
+          h('span', { class: 'infra-dot', 'aria-hidden': 'true' }),
+          h('strong', { class: 'truncate', title: name }, name),
+          h('span', { class: 'dot dot-sm', role: 'img', title: s.label, 'aria-label': s.label, style: { background: s.color } })),
+        h('div', { class: 'row wrap gap-xs' },
+          lane.collector_ip ? h('span', { class: 'badge-mono' }, lane.collector_ip) : null,
+          platform ? h('span', { class: 'mono muted' }, platform) : null),
+        h('div', { class: 'row wrap gap-xs' },
+          h('span', { class: 'mono muted' }, [fmtDur(lane.total_active_sec), (lane.block_count || 0) + '블록', '최대 ' + (lane.parallel_peak || 0) + 'x', fmtNum(totalTokens(lane.total_tokens))].join(' · ')),
+          agentDots(lane.agents))),
+      ganttTrack(lane.blocks, geo, false));
+  }
+
+  function projectRow(lane, geo) {
+    var name = projectName(lane.project);
+    var connector = null;
+    var first = Math.max(lane.first_ts || 0, geo.from), last = Math.min(lane.last_ts || 0, geo.to);
+    if (last > first) {
+      connector = h('span', { class: 'gantt-link', 'aria-hidden': 'true', style: { left: ((first - geo.from) / geo.span * 100) + '%', width: ((last - first) / geo.span * 100) + '%' } });
+    }
+    return h('div', { class: 'gantt-row' },
+      h('div', { class: 'gantt-head' },
+        h('button', { class: 'gantt-project title-md truncate', type: 'button', title: name + ' · 프로젝트 · 폴더에서 보기', onclick: function () { jumpToProject(lane); } }, name),
+        h('div', { class: 'row wrap gap-xs min0' }, asArray(lane.collectors).map(infraPill)),
+        h('span', { class: 'mono muted' }, [fmtDur(lane.total_active_sec), (lane.block_count || 0) + '블록', fmtNum(totalTokens(lane.total_tokens))].join(' · '))),
+      ganttTrack(lane.blocks, geo, true, connector));
+  }
+
+  function jumpToProject(lane) {
+    state.projFilter = lane.project || '';
+    state.projSel = lane.key;
+    state.folderSel = '';
+    state.projMerge = !$('#tl-split').checked;
+    // Show a period that contains the timeline date.
+    var back = isoDiffDays(state.date, todayISO());
+    state.projOffset = back > 0 ? -Math.floor(back / state.projDays) : 0;
+    $('#proj-collector').value = $('#tl-collector').value;
+    $('#proj-agent').value = $('#tl-agent').value;
+    $('#proj-q').value = '';
+    setTab('projects', true);
+  }
+
+  // ---------------------------------------------------------------- project & folder explorer
+  function projRange() {
+    var to = shiftISO(todayISO(), state.projOffset * state.projDays);
+    return { from: shiftISO(to, -(state.projDays - 1)), to: to };
+  }
+
+  function loadProjects(force) {
+    var range = projRange();
+    var params = {
+      collector: $('#proj-collector').value,
+      agent: $('#proj-agent').value,
+      q: $('#proj-q').value.trim(),
+      project: state.projFilter,
+      merge_projects: String(state.projMerge)
+    };
+    if (state.projOffset) { params.from = range.from; params.to = range.to; }
+    else if (state.projDays === 1) params.date = range.to;
+    else params.days = state.projDays;
+    return loadView({
+      tab: 'projects', seqKey: 'projSeq', dataKey: 'projData', rangeKey: range.from + ':' + range.to + ':' + state.projMerge,
+      path: '/views/projects' + qs(params), root: $('#proj-page'), force: force, render: renderProjectsExplorer,
+      fail: function (e) {
+        clear($('#proj-kpis'));
+        clear($('#folder-tree'));
+        clear($('#project-blocks'));
+        clear($('#project-list')).appendChild(empty('프로젝트를 불러오지 못했습니다: ' + e.message));
+      }
+    });
+  }
+
+  function projectList() { return asArray(state.projData && state.projData.projects); }
+  function selectedProject() {
+    return projectList().filter(function (p) { return p.key === state.projSel; })[0] || null;
+  }
+
+  /** Mirrors the server's path normalization: forward slashes and home folded to "~". */
+  function normPath(p) {
+    p = String(p || '').trim().replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/^\.\//, '');
+    if (p.length > 1) p = p.replace(/\/+$/, '');
+    return p.replace(/^(\/root(?=\/|$)|\/(home|Users)\/[^\/]+|[A-Za-z]:\/Users\/[^\/]+)/i, '~');
+  }
+  function folderOf(file) {
+    var p = normPath(file);
+    if (/[\/\\]\s*$/.test(String(file))) return p;
+    var i = p.lastIndexOf('/');
+    return i > 0 ? p.slice(0, i) : '';
+  }
+  function fileInFolder(file, folder) {
+    var dir = folderOf(file), d = normPath(folder);
+    return !!dir && (dir === d || dir.indexOf(d + '/') === 0);
+  }
+  function blockInFolder(b, folder) {
+    return asArray(b.files_touched).some(function (f) { return fileInFolder(f, folder); });
+  }
+  function shortPath(p) {
+    var parts = normPath(p).split('/');
+    return parts.slice(-2).join('/') + '/';
+  }
+
+  function countFolders(nodes) {
+    return asArray(nodes).reduce(function (n, x) { return n + 1 + countFolders(x.children); }, 0);
+  }
+  function refsOfBlocks(blocks) {
+    return groupBy(blocks, function (b) { return b.collector_id || b.collector_name; }).map(function (g) {
+      var b = g.items[0];
+      return { collector_id: b.collector_id, collector_name: b.collector_name, collector_color: b.collector_color, collector_ip: b.collector_ip };
+    });
+  }
+  /** Narrows the server tree to one project's blocks and recomputes the figures. */
+  function scopeTree(nodes, blocks) {
+    return asArray(nodes).map(function (node) {
+      var hits = blocks.filter(function (b) { return blockInFolder(b, node.path); });
+      if (!hits.length) return null;
+      var files = [];
+      hits.forEach(function (b) {
+        asArray(b.files_touched).forEach(function (f) { if (fileInFolder(f, node.path)) files.push(f); });
+      });
+      return {
+        path: node.path, name: node.name, depth: node.depth, blocks: hits.length, files: uniq(files).length,
+        active_sec: duration(hits), tokens: totalTokens(tokensOf(hits)), collectors: refsOfBlocks(hits),
+        agents: uniq(hits.map(function (b) { return b.agent; })), children: scopeTree(node.children, hits)
+      };
+    }).filter(Boolean);
+  }
+  /** Folder nodes for the right column: the whole tree, or the selected project's share of it. */
+  function visibleTree() {
+    var all = asArray(state.projData && state.projData.folder_tree);
+    var p = selectedProject();
+    if (!p) return all;
+    var scoped = scopeTree(all, asArray(p.blocks));
+    if (scoped.length) return scoped;
+    return asArray(p.top_folders).map(function (f) {
+      return Object.assign({ name: f.path, depth: 0, children: [] }, f);
+    });
+  }
+
+  function renderProjectsExplorer() {
+    $all('#proj-period button').forEach(function (b) { b.setAttribute('aria-pressed', String(Number(b.dataset.span) === state.projDays)); });
+    $all('#proj-merge button').forEach(function (b) { b.setAttribute('aria-pressed', String((b.dataset.merge === 'true') === state.projMerge)); });
+    var chip = $('#proj-filter-chip');
+    chip.hidden = !state.projFilter;
+    chip.textContent = '프로젝트: ' + state.projFilter + ' · 필터 해제';
+
+    var data = state.projData;
+    if (!data) {
+      clear($('#proj-kpis'));
+      clear($('#folder-tree'));
+      clear($('#project-blocks'));
+      $('#folder-clear').hidden = true;
+      $('#folder-tree-meta').textContent = '';
+      clear($('#project-list')).appendChild(h('p', { class: 'muted' }, '불러오는 중…'));
+      return;
+    }
+    var projects = projectList();
+    if (state.projSel && !selectedProject()) {
+      var match = projects.filter(function (p) { return state.projFilter && p.project === state.projFilter; })[0];
+      state.projSel = match ? match.key : '';
+    }
+    var blocks = uniqueBlocks(projects);
+    indexViewBlocks(blocks);
+    if (state.tab === 'projects') legendFromBlocks(blocks, '프로젝트 기간');
+
+    var infraIds = [];
+    projects.forEach(function (p) { asArray(p.collectors).forEach(function (c) { infraIds.push(c.collector_id); }); });
+    var kpis = clear($('#proj-kpis'));
+    kpis.appendChild(kpiCard('활성 프로젝트 수', 'account_tree', '', [kpiValue(fmtCount(uniq(projects.map(function (p) { return projectName(p.project); })).length) + '개'), mono(fmtCount(data.total_blocks) + '블록')]));
+    kpis.appendChild(kpiCard('총 활성 시간', 'schedule', '', [kpiValue(fmtDur(data.total_active_sec)), mono(fmtNum(totalTokens(data.total_tokens)) + ' tokens')]));
+    kpis.appendChild(kpiCard('참여 인프라 수', 'dns', '', [kpiValue(uniq(infraIds).length + ' 노드')]));
+    kpis.appendChild(kpiCard('탐지된 폴더 수', 'folder', '', [kpiValue(fmtCount(countFolders(data.folder_tree)) + '개')]));
+
+    renderProjectDetail();
+  }
+
+  /** Re-renders the cards, tree and chain, keeping keyboard focus where it was. */
+  function renderProjectDetail() {
+    var focus = document.activeElement && document.activeElement.getAttribute('data-focus');
+    renderProjectCards();
+    renderFolderTree();
+    renderProjectBlocks();
+    if (focus) {
+      var el = $all('#view-projects [data-focus]').filter(function (x) { return x.getAttribute('data-focus') === focus; })[0];
+      if (el) el.focus({ preventScroll: true });
+    }
+  }
+  function selectProject(key) {
+    state.projSel = state.projSel === key ? '' : key;
+    state.folderSel = '';
+    renderProjectDetail();
+  }
+  function selectFolder(path) {
+    state.folderSel = state.folderSel === path ? '' : path;
+    renderProjectDetail();
+  }
+
+  function renderProjectCards() {
+    var box = clear($('#project-list'));
+    var projects = projectList();
+    if (!projects.length) box.appendChild(empty('조건에 맞는 프로젝트가 없습니다.'));
+    projects.forEach(function (p) { box.appendChild(projectCard(p)); });
+  }
+
+  function projectCard(p) {
+    var name = projectName(p.project);
+    var selected = p.key === state.projSel;
+    var secByFam = {};
+    Object.keys(p.agent_sec || {}).forEach(function (a) { var f = famOf(a); secByFam[f] = (secByFam[f] || 0) + p.agent_sec[a]; });
+    asArray(p.agents).forEach(function (a) { var f = famOf(a); if (secByFam[f] === undefined) secByFam[f] = 0; });
+    var fams = Object.keys(secByFam).sort(function (a, b) { return secByFam[b] - secByFam[a]; });
+    var total = sum(fams, function (f) { return secByFam[f]; });
+    function share(f) { return total ? secByFam[f] / total * 100 : 100 / fams.length; }
+    var chain = asArray(p.blocks).slice().sort(function (a, b) { return a.start_ts - b.start_ts; }).slice(-60);
+    var folders = asArray(p.top_folders).slice(0, 4);
+    return h('article', { class: 'proj-card' + (selected ? ' selected' : ''), onclick: function () { selectProject(p.key); } },
+      h('header', { class: 'row between wrap gap-sm' },
+        h('button', { class: 'row gap-sm min0 proj-title', type: 'button', 'aria-pressed': String(selected), 'data-focus': 'project:' + p.key, onclick: function (e) { e.stopPropagation(); selectProject(p.key); } },
+          icon('folder'), h('span', { class: 'title-md truncate' }, name)),
+        mono([fmtDur(p.total_active_sec), (p.block_count || 0) + '블록', fmtNum(totalTokens(p.total_tokens))].join(' · '))),
+      h('div', { class: 'row wrap gap-xs' }, asArray(p.collectors).map(infraPill)),
+      h('div', { class: 'mix-bar thin', role: 'img', 'aria-label': fams.map(function (f) { return famLabel(f) + ' ' + Math.round(share(f)) + '%'; }).join(', ') },
+        fams.map(function (f) { return h('span', { class: 'ag-' + f, style: { width: share(f) + '%' } }); })),
+      h('div', { class: 'row wrap gap-xs' }, fams.map(function (f) {
+        return h('span', { class: 'agent-badge ag-' + f }, h('span', { class: 'dot', 'aria-hidden': 'true' }), famLabel(f) + ' ' + fmtDur(secByFam[f]));
+      })),
+      chain.length ? h('div', { class: 'stack-xs' },
+        h('div', { class: 'relay', role: 'img', 'aria-label': name + ' 작업 연속 흐름 ' + chain.length + '단계' }, chain.map(function (b) {
+          return h('span', { class: agClass(b.agent), title: fmtDateTime(b.start_ts) + ' · ' + agentLabel(b.agent) + ' · ' + infraTitle(b), style: { 'flex-grow': String(Math.max(1, Math.round((b.duration_sec || 0) / 600))) } });
+        })),
+        h('div', { class: 'row between mono muted' }, h('span', null, fmtDateTime(p.first_ts)), h('span', null, fmtDateTime(p.last_ts)))) : null,
+      folders.length ? h('div', { class: 'row wrap gap-xs' }, folders.map(function (f) {
+        return h('button', {
+          class: 'folder-chip', type: 'button', title: f.path, 'aria-pressed': String(selected && state.folderSel === f.path),
+          'data-focus': 'chip:' + p.key + ':' + f.path,
+          onclick: function (e) {
+            e.stopPropagation();
+            state.projSel = p.key;
+            state.folderSel = f.path;
+            renderProjectDetail();
+          }
+        }, shortPath(f.path) + ' · ' + (f.blocks || 0) + '블록');
+      })) : null);
+  }
+
+  function renderFolderTree() {
+    var box = clear($('#folder-tree'));
+    var nodes = visibleTree();
+    var p = selectedProject();
+    $('#folder-tree-meta').textContent = (p ? projectName(p.project) + ' · ' : '전체 프로젝트 · ') + countFolders(nodes) + '개 폴더';
+    if (!nodes.length) { box.appendChild(h('p', { class: 'body-sm muted' }, '탐지된 폴더가 없습니다.')); return; }
+    var max = Math.max.apply(null, [1].concat(nodes.map(function (n) { return n.active_sec || 0; })));
+    function walk(node, level) {
+      var kids = asArray(node.children);
+      var open = state.folderOpen[node.path] !== undefined ? state.folderOpen[node.path]
+        : level === 0 || (!!state.folderSel && state.folderSel.indexOf(node.path + '/') === 0);
+      var selected = state.folderSel === node.path;
+      var refs = asArray(node.collectors);
+      box.appendChild(h('div', { class: 'tree-row' + (selected ? ' selected' : ''), style: { '--depth': String(level) } },
+        kids.length ? h('button', {
+          class: 'tree-toggle', type: 'button', 'aria-expanded': String(open), 'aria-label': node.name + (open ? ' 접기' : ' 펼치기'),
+          'data-focus': 'toggle:' + node.path,
+          onclick: function () { state.folderOpen[node.path] = !open; renderProjectDetail(); }
+        }, icon(open ? 'expand_more' : 'chevron_right')) : h('span', { class: 'tree-toggle' }),
+        h('button', { class: 'tree-main', type: 'button', 'aria-pressed': String(selected), title: node.path, 'data-focus': 'folder:' + node.path, onclick: function () { selectFolder(node.path); } },
+          icon('folder'),
+          h('span', { class: 'truncate' }, node.name || node.path),
+          h('span', { class: 'tree-bar', 'aria-hidden': 'true' }, h('span', { style: { width: Math.min(100, (node.active_sec || 0) / max * 100) + '%' } })),
+          h('span', { class: 'dot-set', title: refs.map(infraTitle).join(', '), role: 'img', 'aria-label': refs.map(infraTitle).join(', ') },
+            refs.map(function (c) { return h('span', { class: 'square', style: { '--infra': collectorColor(c.collector_color) } }); })),
+          agentDots(node.agents),
+          h('span', { class: 'mono muted tree-stats' }, fmtDur(node.active_sec) + ' · ' + (node.blocks || 0) + '블록 · ' + (node.files || 0) + '파일'))));
+      if (open) kids.forEach(function (k) { walk(k, level + 1); });
+    }
+    nodes.forEach(function (n) { walk(n, 0); });
+  }
+
+  function renderProjectBlocks() {
+    var box = clear($('#project-blocks'));
+    var p = selectedProject();
+    var blocks = p ? asArray(p.blocks).slice() : uniqueBlocks(projectList());
+    if (state.folderSel) blocks = blocks.filter(function (b) { return blockInFolder(b, state.folderSel); });
+    blocks.sort(function (a, b) { return a.start_ts - b.start_ts; });
+    var clearBtn = $('#folder-clear');
+    clearBtn.hidden = !state.folderSel;
+    clearBtn.textContent = shortPath(state.folderSel) + ' · 필터 해제';
+    clearBtn.title = state.folderSel;
+    if (!blocks.length) { box.appendChild(h('p', { class: 'body-sm muted' }, '해당하는 작업 블록이 없습니다.')); return; }
+    if (blocks.length > 200) {
+      box.appendChild(h('p', { class: 'body-sm muted' }, '전체 ' + fmtCount(blocks.length) + '개 중 최근 200개를 표시합니다.'));
+      blocks = blocks.slice(-200);
+    }
+    blocks.forEach(function (b) {
+      box.appendChild(h('button', { class: 'rail-card', type: 'button', 'data-focus': 'block:' + b.block_id, onclick: function () { openBlock(b.block_id); } },
+        h('span', { class: 'row between wrap gap-sm' },
+          h('span', { class: 'row wrap gap-xs min0' }, agentBadge(b.agent), infraPill(b)),
+          mono(fmtDateTime(b.start_ts) + '–' + fmtTime(b.end_ts))),
+        h('span', { class: 'label-md' }, b.title || projectName(b.project)),
+        mono([!p && projectName(b.project), asArray(b.files_touched).length + '파일', fmtNum(totalTokens(b.tokens)) + ' tokens'].filter(Boolean).join(' · '))));
+    });
   }
 
   // ---------------------------------------------------------------- BI
@@ -2050,6 +2668,8 @@
     loadCollectors().catch(function () {});
     if (state.tab === 'calendar') { loadCalendar(true); renderMiniCalendar(); }
     else if (state.tab === 'journal') { loadActivity(true); loadJournal(true); }
+    else if (state.tab === 'timeline') { loadTimeline(true); renderMiniCalendar(); }
+    else if (state.tab === 'projects') { loadProjects(true); renderMiniCalendar(); }
     else if (state.tab === 'analytics') { if (logsVisible()) loadLogs(); else loadMetrics(true); }
     else loadTab(state.tab);
   }
@@ -2130,6 +2750,48 @@
     $('#j-collector').addEventListener('change', function () { loadJournal(); });
     $('#j-agent').addEventListener('change', function () { loadJournal(); });
     $('#j-q').addEventListener('input', function () { debounced(loadJournal, 300); });
+
+    // Timeline (Gantt).
+    $all('#tl-range-switcher button').forEach(function (b) {
+      b.addEventListener('click', function () { state.tlRange = b.dataset.range; loadTab('timeline'); });
+    });
+    $all('#tl-mode button').forEach(function (b) {
+      b.addEventListener('click', function () { state.tlMode = b.dataset.tlMode; renderHeader(); renderTimeline(); });
+    });
+    $all('#tl-color button').forEach(function (b) {
+      b.addEventListener('click', function () { state.tlColor = b.dataset.color; renderTimeline(); });
+    });
+    $('#tl-active-only').addEventListener('change', renderTimeline);
+    $('#tl-split').addEventListener('change', function () { loadTimeline(); });
+    $('#tl-collector').addEventListener('change', function () { loadTimeline(); });
+    $('#tl-agent').addEventListener('change', function () { loadTimeline(); });
+    $('#tl-q').addEventListener('input', function () { debounced(loadTimeline, 300); });
+
+    // Project & folder explorer.
+    $all('#proj-period button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        state.projDays = Number(b.dataset.span);
+        state.projOffset = 0;
+        loadTab('projects');
+      });
+    });
+    $all('#proj-merge button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        state.projMerge = b.dataset.merge === 'true';
+        state.projSel = '';
+        loadProjects();
+      });
+    });
+    $('#proj-filter-chip').addEventListener('click', function () {
+      state.projFilter = '';
+      state.projSel = '';
+      state.folderSel = '';
+      loadProjects();
+    });
+    $('#folder-clear').addEventListener('click', function () { selectFolder(''); });
+    $('#proj-collector').addEventListener('change', function () { loadProjects(); });
+    $('#proj-agent').addEventListener('change', function () { loadProjects(); });
+    $('#proj-q').addEventListener('input', function () { debounced(loadProjects, 300); });
 
     // Analytics.
     $all('.analytics-tab').forEach(function (b) {

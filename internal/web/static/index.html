@@ -44,6 +44,8 @@
         <nav class="nav" aria-label="주 메뉴">
           <a class="nav-item" href="/calendar" data-tab="calendar"><span class="icon" aria-hidden="true">calendar_month</span><span>캘린더</span></a>
           <a class="nav-item" href="/journal" data-tab="journal"><span class="icon" aria-hidden="true">menu_book</span><span>일간 일지</span></a>
+          <a class="nav-item" href="/timeline" data-tab="timeline"><span class="icon" aria-hidden="true">view_timeline</span><span>타임라인 (간트)</span></a>
+          <a class="nav-item" href="/projects" data-tab="projects"><span class="icon" aria-hidden="true">account_tree</span><span>프로젝트 · 폴더</span></a>
           <a class="nav-item" href="/analytics" data-tab="analytics"><span class="icon" aria-hidden="true">monitoring</span><span>통계 / BI &amp; LOG</span></a>
           <a class="nav-item" href="/devices" data-tab="devices"><span class="icon" aria-hidden="true">dns</span><span>기기 및 페어링</span><span id="nav-fleet-count" class="nav-count"></span></a>
           <a class="nav-item" href="/settings" data-tab="settings"><span class="icon" aria-hidden="true">settings</span><span>설정</span></a>
@@ -97,6 +99,11 @@
             <button type="button" data-view="month" aria-pressed="false">월간</button>
             <button type="button" data-view="week" aria-pressed="false">주간</button>
             <button type="button" data-view="day" aria-pressed="false">일간</button>
+          </div>
+          <div id="tl-range-switcher" class="segmented" role="group" aria-label="타임라인 기간 단위" hidden>
+            <button type="button" data-range="day" aria-pressed="true">일간</button>
+            <button type="button" data-range="week" aria-pressed="false">주간</button>
+            <button type="button" data-range="month" aria-pressed="false">월간</button>
           </div>
           <button id="header-export" class="icon-btn" type="button" data-action="open-export-current" aria-label="추출" title="추출"><span class="icon" aria-hidden="true">download</span></button>
           <button class="icon-btn" type="button" data-action="refresh" aria-label="새로고침" title="새로고침"><span class="icon" aria-hidden="true">refresh</span></button>
@@ -204,6 +211,81 @@
             <h2 class="title-md">오늘의 인프라 분포</h2>
             <div id="journal-infra" class="infra-strip"></div>
           </section>
+        </div>
+      </section>
+
+      <!-- 타임라인 (간트) -->
+      <section id="view-timeline" class="view" aria-label="타임라인 (간트)" hidden>
+        <div class="filter-strip">
+          <div class="row wrap gap-sm">
+            <div id="tl-mode" class="segmented" role="group" aria-label="간트 종류">
+              <button type="button" data-tl-mode="infra" aria-pressed="true">인프라 간트</button>
+              <button type="button" data-tl-mode="project" aria-pressed="false">프로젝트 간트</button>
+            </div>
+            <div id="tl-color" class="segmented" role="group" aria-label="막대 색상 기준">
+              <button type="button" data-color="agent" aria-pressed="true">에이전트 색</button>
+              <button type="button" data-color="project" aria-pressed="false">프로젝트 색</button>
+            </div>
+            <label id="tl-active-wrap" class="check"><input id="tl-active-only" type="checkbox"> 활성 기기만</label>
+            <label id="tl-split-wrap" class="check" hidden><input id="tl-split" type="checkbox"> 인프라별 분리</label>
+          </div>
+          <div class="row wrap gap-sm">
+            <select id="tl-collector" class="control mono" aria-label="기기"><option value="">모든 기기</option></select>
+            <select id="tl-agent" class="control" aria-label="에이전트"></select>
+            <input id="tl-q" class="control mono" type="search" placeholder="프로젝트 · 작업 검색" aria-label="프로젝트 및 작업 검색" autocomplete="off">
+          </div>
+        </div>
+        <div class="page wide">
+          <section id="tl-kpis" class="kpi-grid kpi-4" aria-label="타임라인 핵심 지표"></section>
+          <div id="tl-legend" class="row wrap gap-xs" aria-label="프로젝트 색상 범례" hidden></div>
+          <section id="timeline-gantt" class="gantt" aria-label="간트 차트"></section>
+        </div>
+      </section>
+
+      <!-- 프로젝트 · 폴더 -->
+      <section id="view-projects" class="view" aria-label="프로젝트 · 폴더" hidden>
+        <div class="filter-strip">
+          <div class="row wrap gap-sm">
+            <div id="proj-period" class="segmented" role="group" aria-label="조회 기간">
+              <button type="button" data-span="1">일간</button>
+              <button type="button" data-span="7">7일</button>
+              <button type="button" data-span="14">14일</button>
+              <button type="button" data-span="30">30일</button>
+              <button type="button" data-span="90">90일</button>
+            </div>
+            <div id="proj-merge" class="segmented" role="group" aria-label="프로젝트 묶음 방식">
+              <button type="button" data-merge="true" aria-pressed="true">프로젝트 병합</button>
+              <button type="button" data-merge="false" aria-pressed="false">인프라별 분리</button>
+            </div>
+            <button id="proj-filter-chip" class="chip" type="button" hidden></button>
+          </div>
+          <div class="row wrap gap-sm">
+            <select id="proj-collector" class="control mono" aria-label="기기"><option value="">모든 기기</option></select>
+            <select id="proj-agent" class="control" aria-label="에이전트"></select>
+            <input id="proj-q" class="control mono" type="search" placeholder="프로젝트, 폴더 경로 검색…" aria-label="프로젝트 및 폴더 검색" autocomplete="off">
+          </div>
+        </div>
+        <div id="proj-page" class="page wide">
+          <section id="proj-kpis" class="kpi-grid kpi-4" aria-label="프로젝트 핵심 지표"></section>
+          <div class="explorer">
+            <section id="project-list" class="stack min0" aria-label="프로젝트 연속성 목록"></section>
+            <div id="folder-panel" class="stack min0">
+              <section class="panel" aria-labelledby="folder-tree-title">
+                <div class="row between wrap gap-sm">
+                  <h2 id="folder-tree-title" class="title-md">폴더 계층 트리</h2>
+                  <span id="folder-tree-meta" class="mono muted"></span>
+                </div>
+                <div id="folder-tree" class="folder-tree"></div>
+              </section>
+              <section class="panel" aria-labelledby="project-blocks-title">
+                <div class="row between wrap gap-sm">
+                  <h2 id="project-blocks-title" class="title-md">작업 체인</h2>
+                  <button id="folder-clear" class="chip" type="button" hidden></button>
+                </div>
+                <div id="project-blocks" class="stack-sm"></div>
+              </section>
+            </div>
+          </div>
         </div>
       </section>
 
