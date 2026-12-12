@@ -1,10 +1,10 @@
 # AgentLog
 
-> 여러 기기에서 돌아가는 AI 코딩 에이전트(Claude Code, Codex, Hermes, Antigravity, Pi/OMP)의 작업을
+> 여러 기기에서 돌아가는 AI 코딩 에이전트(Claude Code, Codex, Hermes, Antigravity, Pi/OMP, 그리고 파일을 남기지 않는 grokbot 등)의 작업을
 > 한 곳에 모아 **기기 상태 대시보드 · 주간 캘린더 · 작업일지**로 보여 주는 셀프호스팅 도구입니다.
 
 **English summary** — AgentLog is a self-hosted, infrastructure-neutral work journal for AI coding agents
-running on many machines. A tiny edge CLI (`agentlog`) scans local agent session logs, extracts only
+running on many machines, including agents with no local log files (such as grokbot) that POST `agentlog.v2` events directly. A tiny edge CLI (`agentlog`) scans local agent session logs, extracts only
 sanitized metadata (tokens, tools, touched files — never full transcripts), and ships them to a central
 Go server (`agentlog-server`, single static binary + SQLite + embedded Web UI). The Web UI shows device
 health, a weekly calendar of work blocks per agent, and a daily journal with optional LLM summaries
@@ -60,8 +60,52 @@ $env:AGENTLOG_CODE="<CODE>"; irm https://agentlog.example.com/install.ps1 | iex
 | Hermes | `hermes` | 세션, 누계 토큰, 게이트웨이 태그 | 누계 모드 |
 | Antigravity | `antigravity` | 세션, 토큰, 도구 | |
 | Pi / OMP | `pi`, `omp` | 세션, 토큰, 도구 | OMP는 Pi 계열 런타임 |
+| Grokbot 등 비파일 에이전트 | `grokbot` (임의 문자열 가능) | 직접 전송한 세션·토큰·도구 | 로컬 로그 스캐너 없음. `POST /api/v1/ingest` |
 
 원문 대화는 보내지 않습니다. 첫 요청 · 마지막 응답 꼬리 같은 짧은 근거만 정제(secret 마스킹)되어 전송됩니다.
+
+## 파일 없는 에이전트 직접 수집 (`grokbot`)
+
+Claude/Codex처럼 세션 파일을 남기지 않는 에이전트는 엣지 스캐너 없이 `agentlog.v2` 페이로드를 `POST /api/v1/ingest`로 보내면 됩니다. `agent`는 허용 목록이 아닙니다. 비어 있지 않은 문자열이면 저장되고, 캘린더·일지·타임라인·프로젝트·통계에서 그 이름으로 집계됩니다. Web UI는 `grokbot`을 필터·배지·런타임 목록에 포함합니다.
+
+기기 페어링으로 받은 Bearer 토큰이 필요합니다. `event_ts`, `started_at`, `last_activity_at`는 UTC epoch 초입니다.
+
+```sh
+curl -sS -X POST "$AGENTLOG_URL/api/v1/ingest" \
+  -H "Authorization: Bearer $AGENTLOG_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d @- <<'JSON'
+{
+  "schema": "agentlog.v2",
+  "sessions": [{
+    "schema": "agentlog.v2",
+    "agent": "grokbot",
+    "thread_id": "thread-1",
+    "source_seq": 1,
+    "project": "agentlog",
+    "title": "Review the ingest API",
+    "started_at": 1765288920,
+    "last_activity_at": 1765294870
+  }],
+  "events": [{
+    "agent": "grokbot",
+    "thread_id": "thread-1",
+    "source_event_id": "evt-1",
+    "event_ts": 1765294870,
+    "model": "grok-4",
+    "tokens": {
+      "input": 1200,
+      "output": 400,
+      "cache_read": 0,
+      "cache_write": 80,
+      "reasoning": 60
+    }
+  }]
+}
+JSON
+```
+
+같은 `source_event_id`를 다시 보내면 그 이벤트가 갱신됩니다. 부모 스레드는 `parent_ref`로 묶고, 서버가 유휴 간격과 로컬 자정을 기준으로 작업 블록을 만듭니다.
 
 ## 서버 설치
 

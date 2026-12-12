@@ -125,6 +125,69 @@ func TestAnomalies(t *testing.T) {
 	if sec := nightOverlapSec(ts(23, 0), ts(23, 0)+4*3600, kst); sec != 2*3600 {
 		t.Fatalf("overlap=%d", sec)
 	}
+	// Median ratio and mean ratio are stated separately. 200_000 / median 10_000 = 20x,
+	// 200_000 / mean 54_000 ≈ 3.7x. The mean must not inherit 20.0배.
+	details := ""
+	for _, a := range blocks[3].Anomalies {
+		if a.Code == AnomalyTokenSpike {
+			details = a.Details
+		}
+	}
+	const wantDetails = "비캐시 토큰 200.0k (중앙값 10.0k의 20.0배, 평균 54.0k의 3.7배)"
+	if details != wantDetails {
+		t.Fatalf("spike details=%q want %q", details, wantDetails)
+	}
+}
+
+func TestRuleSummaryMatchesClockRange(t *testing.T) {
+	start := time.Date(2026, 12, 9, 10, 2, 50, 0, kst).Unix()
+	end := time.Date(2026, 12, 9, 11, 41, 10, 0, kst).Unix()
+	b := protocol.WorkBlock{Agent: "codex", Project: "agentlog", StartTS: start, EndTS: end, DurationSec: end - start, EventCount: 2,
+		Tokens: protocol.TokenUsage{Input: 10}}
+	summary := RuleSummary(b, kst)
+	if !strings.Contains(summary, "10:02~11:41") || !strings.Contains(summary, "작업 1시간 39분") {
+		t.Fatalf("summary=%s", summary)
+	}
+	if strings.Contains(summary, "1시간 38분") {
+		t.Fatalf("floored duration leaked into summary: %s", summary)
+	}
+	if DisplayDuration(start, end, kst) != "1시간 39분" {
+		t.Fatalf("label=%s", DisplayDuration(start, end, kst))
+	}
+}
+
+func TestMidnightSplitIsStableAcrossWindows(t *testing.T) {
+	loc := kst
+	d9a := time.Date(2026, 12, 9, 23, 40, 0, 0, loc).Unix()
+	d9b := time.Date(2026, 12, 9, 23, 50, 0, 0, loc).Unix()
+	d10a := time.Date(2026, 12, 10, 0, 5, 0, 0, loc).Unix()
+	d10b := time.Date(2026, 12, 10, 0, 15, 0, 0, loc).Unix()
+	// 23:50 → 00:05 is exactly the idle gap, so without a date split this is one block.
+	evs := []protocol.UsageEvent{
+		{CollectorID: "c1", Agent: "claude", ThreadID: "night", SourceEventID: "a", EventTS: d9a, Tokens: protocol.TokenUsage{Input: 10, CacheWrite: 1}},
+		{CollectorID: "c1", Agent: "claude", ThreadID: "night", SourceEventID: "b", EventTS: d9b, Tokens: protocol.TokenUsage{Input: 100, CacheWrite: 30, Reasoning: 5}},
+		{CollectorID: "c1", Agent: "claude", ThreadID: "night", SourceEventID: "c", EventTS: d10a, Tokens: protocol.TokenUsage{Input: 40, CacheRead: 70, Reasoning: 1}},
+		{CollectorID: "c1", Agent: "claude", ThreadID: "night", SourceEventID: "d", EventTS: d10b, Tokens: protocol.TokenUsage{Input: 3}},
+	}
+	sessions := []protocol.SessionMeta{{CollectorID: "c1", Agent: "claude", ThreadID: "night", Project: "agentlog"}}
+	wide := BuildBlocks(sessions, evs, 15, loc)
+	if len(wide) != 2 {
+		t.Fatalf("want 2 day blocks, got %d: %+v", len(wide), wide)
+	}
+	day := func(ts int64) string { return time.Unix(ts, 0).In(loc).Format("2006-01-02") }
+	if day(wide[0].StartTS) != "2026-12-09" || day(wide[0].EndTS) != "2026-12-09" || wide[0].Tokens.Input != 110 || wide[0].Tokens.CacheWrite != 31 || wide[0].DurationSec != 600 {
+		t.Fatalf("dec9=%+v", wide[0])
+	}
+	if day(wide[1].StartTS) != "2026-12-10" || day(wide[1].EndTS) != "2026-12-10" || wide[1].Tokens.Input != 43 || wide[1].Tokens.CacheRead != 70 || wide[1].Tokens.CacheWrite != 0 || wide[1].DurationSec != 600 {
+		t.Fatalf("dec10=%+v", wide[1])
+	}
+	only10 := BuildBlocks(sessions, evs[2:], 15, loc)
+	if len(only10) != 1 || only10[0].BlockID != wide[1].BlockID || only10[0].Tokens != wide[1].Tokens || only10[0].DurationSec != wide[1].DurationSec {
+		t.Fatalf("day window diverged from wide window: day=%+v wide=%+v", only10, wide[1])
+	}
+	if ActiveSec(0) != 60 || ActiveSec(59) != 60 || ActiveSec(60) != 60 || ActiveSec(61) != 61 {
+		t.Fatal("ActiveSec")
+	}
 }
 
 func TestEngineComputeWithCacheAndFilters(t *testing.T) {

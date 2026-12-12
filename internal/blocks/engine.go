@@ -271,9 +271,21 @@ func resolveRoot(sessions map[sessionKey]protocol.SessionMeta, k sessionKey, mem
 	return root
 }
 
+// ActiveSec is the active time charged for one block on Calendar, Journal,
+// Timeline, Projects, and Analytics. A span shorter than one minute still
+// counts as one minute, so a single event is visible and every view agrees.
+func ActiveSec(durationSec int64) int64 {
+	if durationSec < 60 {
+		return 60
+	}
+	return durationSec
+}
+
 // BuildBlocks rolls events up into their root threads and splits each root's
 // timeline whenever adjacent events are more than idleGapMin apart.
-// The result is sorted by StartTS then BlockID. Collector names, anomalies
+// Each block is then confined to a single local calendar day, so a day query
+// and a wider query attribute the same events, duration, and tokens to that
+// day. The result is sorted by StartTS then BlockID. Collector names, anomalies
 // and LLM summaries are not populated.
 func BuildBlocks(sessions []protocol.SessionMeta, events []protocol.UsageEvent, idleGapMin int, loc *time.Location) []protocol.WorkBlock {
 	if idleGapMin <= 0 {
@@ -309,7 +321,9 @@ func BuildBlocks(sessions []protocol.SessionMeta, events []protocol.UsageEvent, 
 		start := 0
 		for i := 1; i <= len(evs); i++ {
 			if i == len(evs) || evs[i].EventTS-evs[i-1].EventTS > gap {
-				out = append(out, buildBlock(gk, evs[start:i], sm, loc))
+				for _, dayEv := range splitEventsByLocalDay(evs[start:i], loc) {
+					out = append(out, buildBlock(gk, dayEv, sm, loc))
+				}
 				start = i
 			}
 		}
@@ -320,6 +334,31 @@ func BuildBlocks(sessions []protocol.SessionMeta, events []protocol.UsageEvent, 
 		}
 		return out[i].BlockID < out[j].BlockID
 	})
+	return out
+}
+
+// splitEventsByLocalDay partitions an already time-sorted event slice at local
+// midnights. Tokens and duration stay on the day the events actually occurred,
+// independent of whether the caller loaded one day or many.
+func splitEventsByLocalDay(evs []protocol.UsageEvent, loc *time.Location) [][]protocol.UsageEvent {
+	if len(evs) == 0 {
+		return nil
+	}
+	var out [][]protocol.UsageEvent
+	var cur []protocol.UsageEvent
+	day := ""
+	for _, ev := range evs {
+		d := time.Unix(ev.EventTS, 0).In(loc).Format("2006-01-02")
+		if day != "" && d != day {
+			out = append(out, cur)
+			cur = nil
+		}
+		day = d
+		cur = append(cur, ev)
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
 	return out
 }
 
@@ -466,7 +505,11 @@ func RuleSummary(b protocol.WorkBlock, loc *time.Location) string {
 	if subject != "" {
 		fmt.Fprintf(&sb, "[%s] ", subject)
 	}
-	fmt.Fprintf(&sb, "%s 작업 %s", b.Agent, humanDuration(b.DurationSec))
+	// Duration is taken from the same minute-truncated clocks printed above.
+	// Flooring raw seconds (10:02:50–11:41:10 → 1시간 38분) disagrees with the
+	// clocks (10:02–11:41 = 1시간 39분) and that shorter figure was copied into
+	// LLM summaries.
+	fmt.Fprintf(&sb, "%s 작업 %s", b.Agent, DisplayDuration(b.StartTS, b.EndTS, loc))
 	parts := []string{fmt.Sprintf("이벤트 %d건", b.EventCount)}
 	parts = append(parts, fmt.Sprintf("토큰 %s(비캐시 %s)", humanTokens(b.Tokens.Total()), humanTokens(b.Tokens.NonCacheTotal())))
 	if n := len(b.ChildThreadIDs); n > 0 {
@@ -490,6 +533,27 @@ func RuleSummary(b protocol.WorkBlock, loc *time.Location) string {
 	sb.WriteString(" · ")
 	sb.WriteString(strings.Join(parts, " · "))
 	return sb.String()
+}
+
+// DisplayDuration is the length shown next to minute-truncated clocks.
+// It matches "HH:MM~HH:MM" instead of flooring leftover seconds.
+func DisplayDuration(startTS, endTS int64, loc *time.Location) string {
+	if loc == nil {
+		loc = loadLocation(DefaultTimezone)
+	}
+	return humanDuration(clockDurationSec(time.Unix(startTS, 0).In(loc), time.Unix(endTS, 0).In(loc)))
+}
+
+// clockDurationSec is the difference of the minute-truncated local clocks,
+// including a date change so a midnight crossing is not negative.
+func clockDurationSec(start, end time.Time) int64 {
+	s := time.Date(start.Year(), start.Month(), start.Day(), start.Hour(), start.Minute(), 0, 0, start.Location())
+	e := time.Date(end.Year(), end.Month(), end.Day(), end.Hour(), end.Minute(), 0, 0, end.Location())
+	sec := int64(e.Sub(s) / time.Second)
+	if sec < 0 {
+		return 0
+	}
+	return sec
 }
 
 func humanDuration(sec int64) string {

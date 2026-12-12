@@ -32,6 +32,8 @@ const (
 
 const defaultSystemPrompt = `당신은 개발자의 AI 에이전트 작업 일지를 작성하는 비서입니다.
 주어진 작업 블록 근거(JSON)만 사용해 한국어로 간결하게 요약하세요. 추측하지 마세요.
+작업 시간 길이는 duration_label(화면 시각을 분 단위로 자른 길이)을 쓰세요. duration_sec를 60으로 나눈 몫은 화면보다 1분 짧을 수 있습니다.
+이상 징후 details의 배율은 중앙값과 평균이 각각 따로 적혀 있습니다. 중앙값 배율을 평균에 다시 붙이지 마세요.
 반드시 다음 JSON 객체 하나만 출력하세요: {"summary":"1~2문장 요약","notes":"특이사항 또는 빈 문자열"}`
 
 // Summarizer produces LLM summaries for work blocks and caches them in the store.
@@ -106,7 +108,11 @@ func (s *Summarizer) SummarizeBlock(ctx context.Context, b protocol.WorkBlock) (
 		return Result{Status: protocol.LLMStatusNone}, ErrDisabled
 	}
 	start := s.now()
-	summary, notes, callErr := s.call(ctx, cfg, b)
+	loc, err := time.LoadLocation(st.Timezone)
+	if err != nil {
+		loc = time.FixedZone("KST", 9*3600)
+	}
+	summary, notes, callErr := s.call(ctx, cfg, b, loc)
 	rec := store.BlockSummary{
 		BlockID:      b.BlockID,
 		EvidenceHash: b.EvidenceHash,
@@ -162,7 +168,7 @@ type llmOutput struct {
 	Notes   string `json:"notes"`
 }
 
-func blockEvidence(b protocol.WorkBlock, includeSnippets bool) map[string]any {
+func blockEvidence(b protocol.WorkBlock, includeSnippets bool, loc *time.Location) map[string]any {
 	ev := map[string]any{
 		"agent":          b.Agent,
 		"project":        b.Project,
@@ -170,6 +176,7 @@ func blockEvidence(b protocol.WorkBlock, includeSnippets bool) map[string]any {
 		"start_ts":       b.StartTS,
 		"end_ts":         b.EndTS,
 		"duration_sec":   b.DurationSec,
+		"duration_label": blocks.DisplayDuration(b.StartTS, b.EndTS, loc),
 		"event_count":    b.EventCount,
 		"child_threads":  len(b.ChildThreadIDs),
 		"gateways":       b.Gateways,
@@ -189,8 +196,8 @@ func blockEvidence(b protocol.WorkBlock, includeSnippets bool) map[string]any {
 	return ev
 }
 
-func (s *Summarizer) call(ctx context.Context, cfg protocol.LLMConfig, b protocol.WorkBlock) (string, string, error) {
-	evidence, err := json.Marshal(blockEvidence(b, cfg.IncludeSnippets))
+func (s *Summarizer) call(ctx context.Context, cfg protocol.LLMConfig, b protocol.WorkBlock, loc *time.Location) (string, string, error) {
+	evidence, err := json.Marshal(blockEvidence(b, cfg.IncludeSnippets, loc))
 	if err != nil {
 		return "", "", err
 	}

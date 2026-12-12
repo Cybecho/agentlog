@@ -25,6 +25,7 @@ html[data-theme="dark"] {
   --antigravity-text: #4CD7F6;
   --codex-text: #4EDEA3;
   --hermes-text: #C0C1FF;
+  --grokbot-text: #FECDD3;
   color-scheme: dark;
 }
 html[data-theme="light"] {
@@ -50,6 +51,7 @@ html[data-theme="light"] {
   --antigravity-text: #00687A;
   --codex-text: #006C49;
   --hermes-text: #494BD6;
+  --grokbot-text: #BE123C;
   color-scheme: light;
 }
 :root {
@@ -58,6 +60,7 @@ html[data-theme="light"] {
   --hermes: #6366f1;
   --antigravity: #06b6d4;
   --pi: #a855f7;
+  --grokbot: #fb7185;
   --display: 'Alata', 'Pretendard Variable', system-ui, sans-serif;
   --sans: 'Instrument Sans', 'Pretendard Variable', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   --mono: 'Spline Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -80,12 +83,14 @@ html[data-theme="light"] {
 .ag-hermes { --brand: var(--hermes); --ag-text: #C0C1FF; --tone: #2F2EBE; --on-tone: #E1E0FF; --on-brand: #FFFFFF; }
 .ag-antigravity { --brand: var(--antigravity); --ag-text: #4CD7F6; --tone: #004E5C; --on-tone: #ACEDFF; --on-brand: #003640; }
 .ag-pi { --brand: var(--pi); --ag-text: #DDB7FF; --tone: #6900B3; --on-tone: #F0DBFF; --on-brand: #FFFFFF; }
+.ag-grokbot { --brand: var(--grokbot); --ag-text: #FECDD3; --tone: #9F1239; --on-tone: #FFE4E6; --on-brand: #4C0519; }
 .ag-other { --brand: var(--outline); --ag-text: var(--on-surface-variant); --tone: var(--surface-high); --on-tone: var(--on-surface); --on-brand: #FFFFFF; }
 html[data-theme="light"] .ag-claude { --ag-text: #855300; --tone: #FFDDB8; --on-tone: #2A1700; --on-brand: #FFFFFF; }
 html[data-theme="light"] .ag-codex { --ag-text: #006C49; --tone: #6FFBBE; --on-tone: #002113; --on-brand: #FFFFFF; }
 html[data-theme="light"] .ag-hermes { --ag-text: #494BD6; --tone: #E1E0FF; --on-tone: #07006C; }
 html[data-theme="light"] .ag-antigravity { --ag-text: #00687A; --tone: #ACEDFF; --on-tone: #001F26; --on-brand: #FFFFFF; }
 html[data-theme="light"] .ag-pi { --ag-text: #842BD2; --tone: #F0DBFF; --on-tone: #2C0051; }
+html[data-theme="light"] .ag-grokbot { --ag-text: #BE123C; --tone: #FFE4E6; --on-tone: #4C0519; --on-brand: #FFFFFF; }
 
 /* ------------------------------------------------------------ base */
 *, *::before, *::after { box-sizing: border-box; }
@@ -320,6 +325,7 @@ fieldset.panel legend + * { clear: both; }
 .accent-codex { color: var(--codex-text); }
 .accent-antigravity { color: var(--antigravity-text); }
 .accent-hermes { color: var(--hermes-text); }
+.accent-grokbot { color: var(--grokbot-text); }
 .accent-error { color: var(--error); }
 .mix-bar { display: flex; gap: 1px; width: 100%; height: 10px; border-radius: var(--full); overflow: hidden; background: var(--surface-container); }
 .mix-bar span { height: 100%; background: var(--brand); }
