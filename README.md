@@ -12,9 +12,13 @@ via any OpenAI-compatible endpoint. Runs anywhere OCI containers run: Docker, Po
 
 ---
 
-## 빠른 시작: 1줄로 엣지 머신 연결하기
+## 온보딩
 
-서버를 실행한 뒤 Web UI의 **페어링·기기**에서 기기 이름과 색상을 선택하고 사전 승인 코드를 발급하세요. 엣지 기기 터미널에서 화면의 명령을 복사해 실행합니다.
+서버를 띄운 뒤, 누가 수집기를 붙이는지에 따라 둘 중 하나를 따르세요.
+
+### Option A — PC / CLI 사용자
+
+기존 `curl` 한 줄 설치와 페어링입니다. Web UI의 **페어링·기기**에서 기기 이름과 색상을 선택하고 사전 승인 코드를 발급하세요. 엣지 기기 터미널에서 화면의 명령을 복사해 실행합니다.
 
 ```sh
 curl -fsSL https://agentlog.example.com/install.sh | sh -s -- <CODE>
@@ -33,6 +37,39 @@ $env:AGENTLOG_CODE="<CODE>"; irm https://agentlog.example.com/install.ps1 | iex
 ```
 
 설치 프로그램은 체크섬을 확인하고 페어링, 진단, 전체 백필 및 5분 주기 수집을 설정합니다. GitHub 원본 PowerShell 스크립트에는 `$env:AGENTLOG_SERVER`도 지정하세요. 사전 승인을 해제했다면 Web UI에서 기기를 승인한 후 백필을 다시 실행하세요. `--no-backfill`, `--no-timer` 등으로 단계를 생략할 수 있습니다 (PowerShell: `-NoBackfill`, `-NoTimer`). 공개 HTTP 서버가 필요한 경우에만 `--allow-insecure`를 사용하세요.
+
+### Option B — AI 에이전트 사용자 (Grok Bot / 비파일 에이전트)
+
+Just give your AI agent this doc link (`docs/AGENT_SETUP.md`) or paste the prompt below.
+
+Grok Bot처럼 세션 파일을 남기지 않는 에이전트는 API를 역분석하거나 수집 스크립트를 새로 작성하지 않습니다. 공식 엔트리포인트 `scripts/agentlog-agent.py`가 페어링, 설정, 적재, 하트비트, 검증을 수행합니다.
+
+- 절차서: [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)
+- https://github.com/Cybecho/agentlog/blob/main/docs/AGENT_SETUP.md
+
+프롬프트의 `<agentlog-host>`, `<port>`, `<collector-name>`, `<bot_name>`만 실제 값으로 바꾼 뒤 전달하세요. 관리자 비밀번호와 페어링 코드는 채팅에 붙이지 말고, 에이전트 환경 변수의 `AGENTLOG_ADMIN_PASSWORD` 또는 `AGENTLOG_CODE`로만 넘기세요.
+
+```text
+Set up AgentLog for this bot by following https://github.com/Cybecho/agentlog/blob/main/docs/AGENT_SETUP.md (in a clone: docs/AGENT_SETUP.md). Use only scripts/agentlog-agent.py. Do not write a custom client or call the HTTP API yourself.
+
+Server: http://<agentlog-host>:<port>
+Collector name: <collector-name>
+Bot name: <bot_name>
+
+Rules:
+- Keep <bot_name> exactly, including Korean or English and spaces.
+- Send agent "grokbot" and project "grokbot/<bot_name>" (one slash; it is a namespace, not a file path).
+- Never print AGENTLOG_ADMIN_PASSWORD, the pairing code, the session cookie, or the collector token. Never cat or upload config.json.
+- Do not put system prompts, secrets, tokens, passwords, or personal data in titles or snippets.
+- One collector covers every bot. Do not pair again for each bot, and do not pass --force unless I say so.
+
+Steps:
+1. Install scripts/agentlog-agent.py with the curl command in the doc, or run python3 scripts/agentlog-agent.py from a clone.
+2. Pair with --name "<collector-name>". If AGENTLOG_CODE is a 6-digit code, pass --code "$AGENTLOG_CODE". Otherwise I will export AGENTLOG_ADMIN_PASSWORD in the environment and you run pair without --code.
+3. Ingest one short activity: --agent grokbot --project "grokbot/<bot_name>" --title "<short title>" --outcome completed (or failed or incomplete).
+4. Install the 90-second heartbeat from the doc (systemd user service, or the cron fallback) and send one heartbeat.
+5. Run verify. Reply with only the collector status, the journal block count, and the project names.
+```
 
 ## 아키텍처
 
@@ -67,6 +104,8 @@ $env:AGENTLOG_CODE="<CODE>"; irm https://agentlog.example.com/install.ps1 | iex
 ## 파일 없는 에이전트 직접 수집 (`grokbot`)
 
 Claude/Codex처럼 세션 파일을 남기지 않는 에이전트는 엣지 스캐너 없이 `agentlog.v2` 페이로드를 `POST /api/v1/ingest`로 보내면 됩니다. `agent`는 허용 목록이 아닙니다. 비어 있지 않은 문자열이면 저장되고, 캘린더·일지·타임라인·프로젝트·통계에서 그 이름으로 집계됩니다. Web UI는 `grokbot`을 필터·배지·런타임 목록에 포함합니다.
+
+에이전트에게 맡길 때는 [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)의 `scripts/agentlog-agent.py`를 쓰세요. 아래 `curl`은 그 도구가 보내는 본문 예시입니다.
 
 7개 서브봇은 모두 `agent: "grokbot"`으로 보내고, 봇 이름은 `project: "grokbot/<bot_name>"`에 그대로 둡니다. 예: `grokbot/Grok Bot`, `grokbot/빌더 봇`, `grokbot/SOS House`, `grokbot/재무 봇`, `grokbot/커리어 봇`, `grokbot/콘텐츠 발행 봇`, `grokbot/시스템선생`. 슬래시는 경로가 아니라 네임스페이스입니다. 서버는 `grokbot/`를 자르거나 `(미지정)`으로 합치지 않습니다. 토큰·도구 텔레메트리가 없으면 카운터를 0으로 두고, 화면에는 `0 tokens` 대신 `토큰 미집계`로 표시합니다. `outcome`은 `completed` / `failed` / `incomplete`이며, 생략하면 서버가 추론합니다.
 
