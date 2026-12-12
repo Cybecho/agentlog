@@ -16,6 +16,11 @@ const (
 	AgentAntigravity = "antigravity"
 	AgentPI          = "pi"
 	AgentOMP         = "omp"
+	// AgentGrokbot is accepted by POST /api/v1/ingest. It has no on-disk
+	// scanner; callers push agentlog.v2 sessions and events directly.
+	// Ingest does not allowlist agent names — any non-empty string is stored
+	// and aggregated under that name.
+	AgentGrokbot = "grokbot"
 )
 
 // Collector lifecycle status values shown on the dashboard.

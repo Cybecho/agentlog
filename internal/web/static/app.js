@@ -12,11 +12,12 @@
     { id: 'codex', label: 'Codex' },
     { id: 'hermes', label: 'Hermes' },
     { id: 'antigravity', label: 'Antigravity' },
-    { id: 'pi', label: 'Pi/OMP' }
+    { id: 'pi', label: 'Pi/OMP' },
+    { id: 'grokbot', label: 'Grokbot' }
   ];
-  // Server-side agent filter values.
-  var AGENT_OPTIONS = [['claude', 'Claude'], ['codex', 'Codex'], ['hermes', 'Hermes'], ['antigravity', 'Antigravity'], ['pi', 'Pi'], ['omp', 'OMP']];
-  var RUNTIMES = ['claude', 'codex', 'hermes', 'antigravity', 'pi'];
+  // Server-side agent filter values. grokbot has no file scanner; it is ingested directly.
+  var AGENT_OPTIONS = [['claude', 'Claude'], ['codex', 'Codex'], ['hermes', 'Hermes'], ['antigravity', 'Antigravity'], ['pi', 'Pi'], ['omp', 'OMP'], ['grokbot', 'Grokbot']];
+  var RUNTIMES = ['claude', 'codex', 'hermes', 'antigravity', 'pi', 'grokbot'];
   var STATUS = {
     online: { label: '온라인', color: 'var(--codex)' },
     delayed: { label: '지연', color: 'var(--claude)' },
@@ -155,17 +156,45 @@
 
   function tz() { return (state.settings && state.settings.timezone) || 'Asia/Seoul'; }
   var partsCache = {};
-  /** Wall-clock parts of an epoch-seconds timestamp in the configured zone. */
-  function tzParts(ts) {
+  function formatParts(ts, opts) {
     var z = tz();
-    if (!partsCache[z]) {
-      var opts = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
-      try { opts.timeZone = z; partsCache[z] = new Intl.DateTimeFormat('en-CA', opts); }
-      catch (e) { delete opts.timeZone; partsCache[z] = new Intl.DateTimeFormat('en-CA', opts); }
+    var key = z + '\0' + Object.keys(opts).sort().join(',');
+    if (!partsCache[key]) {
+      var o = {};
+      Object.keys(opts).forEach(function (k) { o[k] = opts[k]; });
+      try { o.timeZone = z; partsCache[key] = new Intl.DateTimeFormat('en-CA', o); }
+      catch (e) { delete o.timeZone; partsCache[key] = new Intl.DateTimeFormat('en-CA', o); }
     }
     var p = {};
-    partsCache[z].formatToParts(new Date(ts * 1000)).forEach(function (x) { p[x.type] = x.value; });
-    return { date: p.year + '-' + p.month + '-' + p.day, hour: Number(p.hour) % 24, minute: Number(p.minute) };
+    partsCache[key].formatToParts(new Date(ts * 1000)).forEach(function (x) { if (x.type !== 'literal') p[x.type] = x.value; });
+    return p;
+  }
+  // hour 24 is local midnight. The calendar day comes from a date-only format:
+  // asking for the hour in the same formatToParts call makes some engines report
+  // hour 24 on the previous date, which drew 00:xx blocks in the prior column.
+  function normalizeZonedClock(dateOnly, hour, minute) {
+    hour = Number(hour);
+    minute = Number(minute);
+    if (!isFinite(hour)) hour = 0;
+    if (!isFinite(minute)) minute = 0;
+    if (hour >= 24) hour = hour % 24;
+    if (hour < 0) hour = 0;
+    return { date: dateOnly, hour: hour, minute: minute };
+  }
+  /** Wall-clock parts of an epoch-seconds timestamp in the configured zone. */
+  function tzParts(ts) {
+    var dateP = formatParts(ts, { year: 'numeric', month: '2-digit', day: '2-digit' });
+    var timeP = formatParts(ts, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    var date = (dateP.year || '0000') + '-' + (dateP.month || '01') + '-' + (dateP.day || '01');
+    return normalizeZonedClock(date, timeP.hour, timeP.minute);
+  }
+  /** Run fn(zone), falling back when the configured zone is rejected. */
+  function safeTZ(fn) {
+    var zones = [tz(), 'UTC'];
+    for (var i = 0; i < zones.length; i++) {
+      try { return fn(zones[i]); } catch (e) { /* try the next zone */ }
+    }
+    try { return fn(undefined); } catch (e2) { return ''; }
   }
   function dayOf(ts) { return tzParts(ts).date; }
   function fmtTime(ts) {
@@ -177,6 +206,21 @@
     if (!ts) return '-';
     var d = dayOf(ts);
     return d.slice(5, 7) + '/' + d.slice(8) + ' ' + fmtTime(ts);
+  }
+  /** Clock range. A different end date is printed so 20:53–13:10 is not inverted. */
+  function fmtRange(start, end) {
+    if (!start) return '-';
+    var sd = dayOf(start), ed = dayOf(end || start);
+    if (sd === ed) return fmtTime(start) + '–' + fmtTime(end);
+    return fmtDateTime(start) + '–' + fmtDateTime(end);
+  }
+  /** Seconds between the minute-truncated clocks, matching the printed range. */
+  function clockSpanSec(start, end) {
+    var s = tzParts(start), e = tzParts(end || start);
+    var a = parseISO(s.date), b = parseISO(e.date);
+    if (!a || !b) return 0;
+    var sec = Math.round((b.getTime() - a.getTime()) / 1000) + ((e.hour * 60 + e.minute) - (s.hour * 60 + s.minute)) * 60;
+    return sec > 0 ? sec : 0;
   }
   function fmtAgo(ts) {
     if (!ts) return '기록 없음';
@@ -242,6 +286,12 @@
   function agClass(a) { return 'ag-' + famOf(a); }
   function totalTokens(t) { t = t || {}; return (t.input || 0) + (t.output || 0) + (t.cache_read || 0) + (t.cache_write || 0) + (t.reasoning || 0); }
   function nonCache(t) { t = t || {}; return (t.input || 0) + (t.output || 0) + (t.reasoning || 0); }
+  function cacheTokens(t) { t = t || {}; return (t.cache_read || 0) + (t.cache_write || 0); }
+  /** 일반 + 캐시 equals totalTokens (reasoning is inside 일반, cache write inside 캐시). */
+  function tokenPartsLabel(t) { return '일반 ' + fmtNum(nonCache(t)) + ' / 캐시 ' + fmtNum(cacheTokens(t)); }
+  function tokenExactTitle(t) {
+    return '일반 ' + fmtCount(nonCache(t)) + ' + 캐시 ' + fmtCount(cacheTokens(t)) + ' = ' + fmtCount(totalTokens(t));
+  }
   function cacheRate(t) {
     t = t || {};
     var d = (t.input || 0) + (t.cache_read || 0) + (t.cache_write || 0);
@@ -253,7 +303,12 @@
     return into;
   }
   function tokensOf(blocks) { return blocks.reduce(function (acc, b) { return addTokens(acc, b.tokens); }, {}); }
-  function duration(blocks) { return sum(blocks, function (b) { return b.duration_sec; }); }
+  // Same rule as blocks.ActiveSec / server blockSeconds.
+  function activeSec(b) {
+    var s = Number(b && b.duration_sec) || 0;
+    return s < 60 ? 60 : s;
+  }
+  function duration(blocks) { return sum(blocks, activeSec); }
   function hasAnomaly(b) { return asArray(b.anomalies).length > 0; }
   function anomalyText(b) { return asArray(b.anomalies).map(function (a) { return a.label || a.code; }).join(', '); }
   function summaryText(b) { return b.llm_summary || b.rule_summary || ''; }
@@ -668,7 +723,7 @@
   }
   function legendFromBlocks(blocks, basis) {
     var by = {}, total = 0;
-    blocks.forEach(function (b) { var f = famOf(b.agent), v = b.duration_sec || 0; by[f] = (by[f] || 0) + v; total += v; });
+    blocks.forEach(function (b) { var f = famOf(b.agent), v = activeSec(b); by[f] = (by[f] || 0) + v; total += v; });
     if (!total && blocks.length) {
       by = {};
       blocks.forEach(function (b) { var f = famOf(b.agent); by[f] = (by[f] || 0) + (totalTokens(b.tokens) || 1); });
@@ -831,7 +886,11 @@
       extra || null);
   }
   function kpiValue(text, cls) { return h('p', { class: 'kpi-value ' + (cls || '') }, text); }
-  function mono(text, cls) { return h('span', { class: 'mono ' + (cls || 'muted') }, text); }
+  function mono(text, cls, title) {
+    var attrs = { class: 'mono ' + (cls || 'muted') };
+    if (title) attrs.title = title;
+    return h('span', attrs, text);
+  }
 
   function renderMonthKpis(blocks) {
     var box = clear($('#month-kpis'));
@@ -840,15 +899,26 @@
     var activeDays = uniq(blocks.map(function (b) { return dayOf(b.start_ts); })).length;
     var anomalies = {};
     var anomalyBlocks = blocks.filter(hasAnomaly);
-    anomalyBlocks.forEach(function (b) { asArray(b.anomalies).forEach(function (a) { var k = a.label || a.code; anomalies[k] = (anomalies[k] || 0) + 1; }); });
+    var typeTotal = 0;
+    anomalyBlocks.forEach(function (b) {
+      asArray(b.anomalies).forEach(function (a) {
+        var k = a.label || a.code;
+        anomalies[k] = (anomalies[k] || 0) + 1;
+        typeTotal++;
+      });
+    });
     var breakdown = Object.keys(anomalies).sort(function (a, b) { return anomalies[b] - anomalies[a]; }).slice(0, 2).map(function (k) { return k + ' ' + anomalies[k]; }).join(' · ');
+    // A block can carry several flags, so type counts are not a partition of the block count.
+    var anomalySub = anomalyBlocks.length
+      ? '블록 기준' + (typeTotal !== anomalyBlocks.length ? ' · 유형 ' + typeTotal + '건' : '') + (breakdown ? ' · ' + breakdown : '')
+      : '감지 없음';
     var mix = agentRollup(blocks).sort(function (a, b) { return b.sec - a.sec; });
     function share(g) { return sec ? Math.round(g.sec / sec * 100) : 0; }
 
     box.appendChild(kpiCard('총 활성 시간', 'schedule', '', [kpiValue(fmtHours(sec)), mono(activeDays + '일 활성', 'accent-codex')]));
     box.appendChild(kpiCard('작업 블록', 'view_timeline', '', [kpiValue(fmtCount(blocks.length) + '개'), mono('일평균 ' + (activeDays ? (blocks.length / activeDays).toFixed(1) : '0'))]));
-    box.appendChild(kpiCard('일반 vs 캐시 토큰', 'token', '', [kpiValue(fmtNum(nonCache(tokens)) + ' / ' + fmtNum(tokens.cache_read), 'md'), mono(pct(cacheRate(tokens)), 'accent-antigravity')]));
-    box.appendChild(kpiCard('이상 징후', 'warning', 'accent-error', [kpiValue(anomalyBlocks.length + '건', anomalyBlocks.length ? 'is-error' : ''), mono(breakdown || '감지 없음')]));
+    box.appendChild(kpiCard('일반 vs 캐시 토큰', 'token', '', [kpiValue(fmtNum(nonCache(tokens)) + ' / ' + fmtNum(cacheTokens(tokens)), 'md'), mono(pct(cacheRate(tokens)) + ' · ' + tokenExactTitle(tokens), 'accent-antigravity')]));
+    box.appendChild(kpiCard('이상 징후', 'warning', 'accent-error', [kpiValue(anomalyBlocks.length + '건', anomalyBlocks.length ? 'is-error' : ''), mono(anomalySub)]));
     box.appendChild(kpiCard('에이전트 비중', 'donut_small', '', [
       h('div', { class: 'mix-bar', role: 'img', 'aria-label': mix.map(function (g) { return famLabel(g.fam) + ' ' + share(g) + '%'; }).join(', ') || '데이터 없음' },
         mix.map(function (g) { return h('span', { class: 'ag-' + g.fam, title: famLabel(g.fam) + ' ' + share(g) + '%', style: { width: share(g) + '%' } }); }))
@@ -950,7 +1020,7 @@
     var width = 100 / seg.lanes;
     var machine = infraName(b) + (b.collector_ip ? ' · ' + b.collector_ip : '');
     var title = b.title || b.project || agentLabel(b.agent);
-    var tip = title + ' · ' + agentLabel(b.agent) + ' · ' + machine + ' · ' + fmtTime(b.start_ts) + '–' + fmtTime(b.end_ts) + (hasAnomaly(b) ? ' · ' + anomalyText(b) : '');
+    var tip = title + ' · ' + agentLabel(b.agent) + ' · ' + machine + ' · ' + fmtRange(b.start_ts, b.end_ts) + (hasAnomaly(b) ? ' · ' + anomalyText(b) : '');
     return h('button', {
       class: 'week-block ' + agClass(b.agent), type: 'button', title: tip, 'aria-label': tip,
       style: {
@@ -1017,7 +1087,7 @@
         h('div', { class: 'row between' },
           h('span', { class: 'row gap-sm label-md' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), famLabel(g.fam)),
           h('span', { class: 'mono' }, fmtNum(totalTokens(g.tokens)))),
-        h('div', { class: 'row between mono muted' }, h('span', null, '일반 ' + fmtNum(nonCache(g.tokens))), h('span', null, '캐시 ' + fmtNum(g.tokens.cache_read)))));
+        h('div', { class: 'row between mono muted', title: tokenExactTitle(g.tokens) }, h('span', null, '일반 ' + fmtNum(nonCache(g.tokens))), h('span', null, '캐시 ' + fmtNum(cacheTokens(g.tokens))))));
     });
     groups.forEach(function (g) {
       workBox.appendChild(h('div', { class: 'rail-card' },
@@ -1113,7 +1183,7 @@
     body.appendChild(h('div', { class: 'row wrap gap-sm' },
       agentBadge(b.agent),
       infraTag(infraName(b), b.collector_color, b.collector_ip),
-      mono(mmdd(dayOf(b.start_ts)) + ' ' + fmtTime(b.start_ts) + '–' + fmtTime(b.end_ts) + ' (' + fmtDur(b.duration_sec) + ')')));
+      mono(fmtRange(b.start_ts, b.end_ts) + ' (' + fmtDur(clockSpanSec(b.start_ts, b.end_ts)) + ')')));
 
     if (hasAnomaly(b)) {
       body.appendChild(section('이상 징후', asArray(b.anomalies).map(function (a) {
@@ -1268,7 +1338,7 @@
           infraTag(infraName(b), b.collector_color, b.collector_ip),
           h('h3', null, b.title || b.project || '작업 블록'),
           asArray(b.anomalies).map(function (a) { return h('span', { class: 'badge-anomaly' }, a.label || a.code); })),
-        mono(fmtTime(b.start_ts) + '–' + fmtTime(b.end_ts) + ' · ' + fmtDur(b.duration_sec))),
+        mono(fmtRange(b.start_ts, b.end_ts) + ' · ' + fmtDur(clockSpanSec(b.start_ts, b.end_ts)))),
       h('p', null, summaryText(b) || '요약 없음'),
       h('footer', null,
         mono(shown.length ? shown.join(' · ') : (b.project || '수정한 파일 없음')),
@@ -1326,7 +1396,7 @@
       '- 블록 ' + blocks.length + '개 · 총 토큰 ' + totalTokens(r.total_tokens).toLocaleString('en-US') + ' (비캐시 ' + nonCache(r.total_tokens).toLocaleString('en-US') + ')', ''];
     blocks.forEach(function (b) {
       var t = b.tokens || {};
-      out.push('## ' + fmtTime(b.start_ts) + '–' + fmtTime(b.end_ts) + ' · ' + b.agent + ' @ ' + infraName(b) + (b.collector_ip ? ' (' + b.collector_ip + ')' : '') + (b.title ? ' · ' + b.title : ''));
+      out.push('## ' + fmtRange(b.start_ts, b.end_ts) + ' · ' + b.agent + ' @ ' + infraName(b) + (b.collector_ip ? ' (' + b.collector_ip + ')' : '') + (b.title ? ' · ' + b.title : ''));
       if (b.project) out.push('- 프로젝트: ' + b.project);
       out.push('- 토큰: ' + totalTokens(t).toLocaleString('en-US') + ' (in ' + (t.input || 0) + ' / out ' + (t.output || 0) + ' / cache_r ' + (t.cache_read || 0) + ' / cache_w ' + (t.cache_write || 0) + ' / reasoning ' + (t.reasoning || 0) + ')');
       if (asArray(b.files_touched).length) out.push('- 변경 파일: ' + asArray(b.files_touched).map(function (f) { return '`' + f + '`'; }).join(', '));
@@ -1689,7 +1759,7 @@
     box.appendChild(kpiCard('총 활성 시간', 'schedule', '', [kpiValue(fmtDur(data.total_active_sec))]));
     box.appendChild(kpiCard('작업 블록', 'view_timeline', '', [kpiValue(fmtCount(data.total_blocks) + '개'), mono('유휴 간격 ' + (data.idle_gap_minutes || 15) + '분')]));
     box.appendChild(kpiCard('활성 인프라', 'dns', '', [kpiValue(active + ' / ' + infraLanes.length + ' 노드'), mono('최대 병렬 ' + peak + 'x', 'accent-hermes')]));
-    box.appendChild(kpiCard('총 토큰', 'token', '', [kpiValue(fmtNum(totalTokens(t))), mono('일반 ' + fmtNum(nonCache(t)) + ' / 캐시 ' + fmtNum(t.cache_read))]));
+    box.appendChild(kpiCard('총 토큰', 'token', '', [kpiValue(fmtNum(totalTokens(t))), mono(tokenPartsLabel(t), 'muted', tokenExactTitle(t))]));
   }
 
   /** Time ruler labels plus the shared gridline layer for the current window. */
@@ -1753,7 +1823,7 @@
     var label = (project ? agentLabel(b.agent) : projectName(b.project)) + (title ? ' · ' + title : project ? '' : ' · ' + agentLabel(b.agent));
     var tip = [
       infraTitle(b), agentLabel(b.agent), projectName(b.project), title || '(제목 없음)',
-      fmtDateTime(b.start_ts) + ' – ' + fmtDateTime(b.end_ts) + ' (' + fmtDur(b.duration_sec) + ')',
+      fmtRange(b.start_ts, b.end_ts) + ' (' + fmtDur(clockSpanSec(b.start_ts, b.end_ts)) + ')',
       fmtNum(totalTokens(b.tokens)) + ' tokens',
       hasAnomaly(b) ? '이상 징후: ' + anomalyText(b) : ''
     ].filter(Boolean).join('\n');
@@ -2084,7 +2154,7 @@
       box.appendChild(h('button', { class: 'rail-card', type: 'button', 'data-focus': 'block:' + b.block_id, onclick: function () { openBlock(b.block_id); } },
         h('span', { class: 'row between wrap gap-sm' },
           h('span', { class: 'row wrap gap-xs min0' }, agentBadge(b.agent), infraPill(b)),
-          mono(fmtDateTime(b.start_ts) + '–' + fmtTime(b.end_ts))),
+          mono(fmtRange(b.start_ts, b.end_ts))),
         h('span', { class: 'label-md' }, b.title || projectName(b.project)),
         mono([!p && projectName(b.project), asArray(b.files_touched).length + '파일', fmtNum(totalTokens(b.tokens)) + ' tokens'].filter(Boolean).join(' · '))));
     });
@@ -2144,7 +2214,7 @@
     box.appendChild(card('평균 작업 블록 길이', 'timelapse', '', fmtDur(m.avg_block_duration_sec), fmtCount(m.total_blocks) + '블록', 'muted',
       '총 활성 시간 ' + fmtDur(m.total_active_sec)));
     box.appendChild(card('도구 호출 성공률', 'check_circle', 'accent-antigravity', pct(m.tool_success_rate), fmtCount(m.total_tool_calls) + '회', 'muted',
-      '오류 ' + fmtCount(m.total_errors) + '건 · 이상 징후 ' + fmtCount(m.anomaly_count) + '건'));
+      '오류 ' + fmtCount(m.total_errors) + '건 · 이상 징후 유형 ' + fmtCount(m.anomaly_count) + '건'));
     box.appendChild(card('멀티 인프라 병렬도', 'hub', 'accent-hermes', '최대 ' + (m.parallelism_peak || 0) + 'x', (m.active_collectors || 0) + '개 기기', 'muted',
       names.length ? names.join(' + ') : '활동한 기기 없음'));
   }
@@ -2152,18 +2222,25 @@
   function renderTrend(m) {
     var trend = clear($('#metric-trend'));
     var days = asArray(m.daily_trend);
-    var max = Math.max.apply(null, [1].concat(days.map(function (x) { return (x.non_cache_tokens || 0) + (x.cache_read_tokens || 0); })));
+    function trendCache(x) {
+      var total = x.total_tokens || 0;
+      var non = x.non_cache_tokens || 0;
+      var cache = total - non;
+      return cache > 0 ? cache : 0;
+    }
+    var max = Math.max.apply(null, [1].concat(days.map(function (x) { return (x.non_cache_tokens || 0) + trendCache(x); })));
     $('#metric-trend-title').textContent = '일별 토큰 사용량 추이 (' + (state.metricOffset ? days.length + '일' : '최근 ' + state.metricDays + '일') + ')';
     trend.classList.toggle('dense', days.length > 20);
     var every = Math.max(1, Math.ceil(days.length / 14));
     if (!days.length) trend.appendChild(empty('데이터 없음'));
     days.forEach(function (x, i) {
-      var label = x.date + ' · 일반 ' + fmtNum(x.non_cache_tokens) + ' · 캐시 읽기 ' + fmtNum(x.cache_read_tokens);
+      var cache = trendCache(x);
+      var label = x.date + ' · 일반 ' + fmtNum(x.non_cache_tokens) + ' · 캐시 ' + fmtNum(cache) + ' · 합계 ' + fmtNum(x.total_tokens);
       var showTick = (days.length - 1 - i) % every === 0;
       trend.appendChild(h('div', { class: 'trend-item', title: label, role: 'img', 'aria-label': label },
         h('div', { class: 'trend-bars' },
           h('div', { class: 'bar-normal', style: { height: ((x.non_cache_tokens || 0) / max * 100) + '%' } }),
-          h('div', { class: 'bar-cache', style: { height: ((x.cache_read_tokens || 0) / max * 100) + '%' } })),
+          h('div', { class: 'bar-cache', style: { height: (cache / max * 100) + '%' } })),
         h('small', null, showTick ? (every > 1 ? x.date.slice(5).replace('-', '/') : x.date.slice(8)) : '')));
     });
   }
@@ -2200,7 +2277,7 @@
     var heads = state.infraDetail
       ? Array.from({ length: 24 }, function (_, i) { return pad2(i); })
       : ['새벽 (00–06)', '오전 (06–12)', '오후 (12–18)', '심야 (18–24)'];
-    var tones = ['ag-claude', 'ag-codex', 'ag-hermes', 'ag-antigravity', 'ag-pi'];
+    var tones = ['ag-claude', 'ag-codex', 'ag-hermes', 'ag-antigravity', 'ag-pi', 'ag-grokbot'];
     var body = rows.map(function (x, row) {
       var hourly = x.hourly_minutes || [];
       var name = x.collector_name || x.collector_id;
@@ -2865,4 +2942,26 @@
     wire();
     checkAuth().then(function (ok) { if (ok) boot(); });
   });
+
+  if (typeof globalThis !== 'undefined' && globalThis.__AGENTLOG_TEST__) {
+    globalThis.__agentlogTest = {
+      setTimezone: function (z) { state.settings = { timezone: z }; partsCache = {}; },
+      tzParts: tzParts,
+      normalizeZonedClock: normalizeZonedClock,
+      safeTZ: safeTZ,
+      fmtLogTime: fmtLogTime,
+      activeSec: activeSec,
+      clockSpanSec: clockSpanSec,
+      totalTokens: totalTokens,
+      nonCache: nonCache,
+      cacheTokens: cacheTokens,
+      dayLayout: dayLayout,
+      fmtRange: fmtRange,
+      FAMILIES: FAMILIES,
+      AGENT_OPTIONS: AGENT_OPTIONS,
+      RUNTIMES: RUNTIMES,
+      famOf: famOf,
+      agentLabel: agentLabel
+    };
+  }
 })();

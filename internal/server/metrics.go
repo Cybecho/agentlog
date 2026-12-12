@@ -92,11 +92,11 @@ func cacheRate(t protocol.TokenUsage) float64 {
 	}
 	return math.Round(float64(t.CacheRead)/float64(d)*1000) / 10
 }
+
+// blockSeconds is the shared active-time definition (blocks.ActiveSec):
+// sub-minute blocks count as one minute on every page.
 func blockSeconds(b protocol.WorkBlock) int64 {
-	if b.DurationSec < 60 {
-		return 60
-	}
-	return b.DurationSec
+	return blocks.ActiveSec(b.DurationSec)
 }
 func aggregateMetrics(from, to int64, zone string, loc *time.Location, bs []protocol.WorkBlock, collectors []protocol.CollectorInfo) protocol.MetricsResponse {
 	out := protocol.MetricsResponse{FromTS: from, ToTS: to, Timezone: zone, TotalBlocks: len(bs), DailyTrend: []protocol.DailyMetric{}, AgentEfficiency: []protocol.AgentMetric{}, InfraHourly: []protocol.InfraHourlyMetric{}, ProjectMetrics: []protocol.ProjectMetric{}}

@@ -157,6 +157,7 @@ func TestStitchDesignTokens(t *testing.T) {
 		"#6366f1", "#C0C1FF", "#2F2EBE", "#E1E0FF",
 		"#06b6d4", "#4CD7F6", "#004E5C", "#ACEDFF",
 		"#a855f7", "#DDB7FF", "#6900B3", "#F0DBFF",
+		"#fb7185", "#FECDD3", "#9F1239", "#FFE4E6", ".ag-grokbot", ".accent-grokbot",
 		// radii, shell and layout proportions
 		"--r-sm: 2px", "--r: 3px", "--r-md: 4px", "--r-lg: 6px",
 		"width: 240px", "max-width: 1160px", "minmax(0, 1fr) 300px", "min-height: 126px",
@@ -242,7 +243,7 @@ func TestAnalyticsAndLogs(t *testing.T) {
 		`id="log-levels"`, `id="log-event"`, `<option>export</option>`, `id="log-q"`, `id="log-refresh"`, `id="log-auto"`, `id="log-table"`,
 	)
 	assertContains(t, "app.js", asset(t, "/app.js"),
-		`'/metrics'`, `'/logs'`, `setInterval(loadLogs, 5000)`,
+		`'/metrics'`, `'/logs'`, `function safeTZ`, `setInterval(loadLogs, 5000)`,
 		`savings`, `timelapse`, `check_circle`, `'hub'`,
 		`'새벽 (00–06)'`, `'오전 (06–12)'`, `'오후 (12–18)'`, `'심야 (18–24)'`, `[0, 6, 12, 18]`, `hourly_minutes`,
 		`'프로젝트', '활성 시간', '총 토큰', '도구 호출', '오류율'`,
@@ -258,7 +259,8 @@ func TestPairingDevicesAndSettings(t *testing.T) {
 		`'/pairing/codes'`, `auto_approve:`, `'/install.sh | sh -s -- '`, `'/install.ps1 | iex'`,
 		`api('PATCH', '/collectors/'`, `/approve`, `/rotate`, `/revoke`, `api('GET', '/dashboard')`,
 		`collector_ip`, `last_ip`, `infraTag`, `이름·색상 편집`, `런타임 상세`,
-		`var RUNTIMES = ['claude', 'codex', 'hermes', 'antigravity', 'pi'];`,
+		`var RUNTIMES = ['claude', 'codex', 'hermes', 'antigravity', 'pi', 'grokbot'];`,
+		`{ id: 'grokbot', label: 'Grokbot' }`, `['grokbot', 'Grokbot']`, `function safeTZ`,
 		`api('PUT', '/settings'`, `'/auth/status'`, `fetch('/healthz'`,
 	)
 }

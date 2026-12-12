@@ -192,6 +192,64 @@ func TestSchedulerRunsAndCancels(t *testing.T) {
 	}
 }
 
+func TestLLMEvidenceSeparatesClockDurationAndMultipliers(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Seoul")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 9, 10, 2, 50, 0, loc).Unix()
+	end := time.Date(2026, 12, 9, 11, 41, 10, 0, loc).Unix()
+	mk := func(nc int64) protocol.WorkBlock {
+		return protocol.WorkBlock{StartTS: start, EndTS: end, DurationSec: end - start, Tokens: protocol.TokenUsage{Input: nc}}
+	}
+	// Same distribution as blocks.TestAnomalies: median 10.0k → 20.0x, mean 54.0k → 3.7x.
+	spike := []protocol.WorkBlock{mk(10_000), mk(10_000), mk(10_000), mk(200_000), mk(40_000)}
+	blocks.DetectAnomalies(spike, loc)
+	var flag protocol.AnomalyFlag
+	for _, a := range spike[3].Anomalies {
+		if a.Code == blocks.AnomalyTokenSpike {
+			flag = a
+		}
+	}
+	const wantDetails = "비캐시 토큰 200.0k (중앙값 10.0k의 20.0배, 평균 54.0k의 3.7배)"
+	if flag.Details != wantDetails {
+		t.Fatalf("anomaly details=%q", flag.Details)
+	}
+	b := protocol.WorkBlock{
+		BlockID: "blk_clock", EvidenceHash: "h", Agent: "codex",
+		StartTS: start, EndTS: end, DurationSec: end - start,
+		RuleSummary: blocks.RuleSummary(protocol.WorkBlock{Agent: "codex", StartTS: start, EndTS: end, DurationSec: end - start}, loc),
+		Anomalies:   []protocol.AnomalyFlag{flag},
+	}
+	var body string
+	var system string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Messages) >= 2 {
+			system, body = req.Messages[0].Content, req.Messages[1].Content
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"summary\":\"ok\",\"notes\":\"\"}"}}]}`))
+	}))
+	defer srv.Close()
+	repo, eng := setup(t)
+	enable(t, repo, srv.URL, "k")
+	if _, err := New(repo, eng).SummarizeBlock(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(system, "중앙값 배율을 평균에 다시 붙이지 마세요") || !strings.Contains(system, "duration_label") {
+		t.Fatalf("system prompt missing duration/multiplier guard: %s", system)
+	}
+	for _, want := range []string{"duration_label", "1시간 39분", "10:02~11:41", "중앙값 10.0k의 20.0배", "평균 54.0k의 3.7배"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("LLM evidence missing %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "1시간 38분") || strings.Count(body, "20.0배") != 1 {
+		t.Fatalf("LLM evidence inherited a false duration or multiplier: %s", body)
+	}
+}
+
 func containsStr(s, sub string) bool { return strings.Contains(s, sub) }
 
 func TestRunOnceExcludesOldButManualAllowsIt(t *testing.T) {

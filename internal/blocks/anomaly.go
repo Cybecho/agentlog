@@ -2,6 +2,7 @@ package blocks
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -11,7 +12,9 @@ import (
 // DetectAnomalies attaches rule-based anomaly flags to every block.
 // night_long is evaluated in seoul (Asia/Seoul). token_spike compares each
 // block's non-cache tokens against the median of all blocks in the set
-// (falling back to the mean when the median is zero).
+// (falling back to the mean when the median is zero). The details string
+// states the median multiplier and the mean multiplier separately so the UI
+// and LLM summaries do not apply one ratio to both baselines.
 func DetectAnomalies(blocks []protocol.WorkBlock, seoul *time.Location) {
 	if seoul == nil {
 		seoul = loadLocation(DefaultTimezone)
@@ -34,10 +37,9 @@ func DetectAnomalies(blocks []protocol.WorkBlock, seoul *time.Location) {
 		nc := b.Tokens.NonCacheTotal()
 		if len(blocks) > 1 && nc >= tokenSpikeMinimum && baseline > 0 && float64(nc) > tokenSpikeMultiplier*baseline {
 			b.Anomalies = append(b.Anomalies, protocol.AnomalyFlag{
-				Code:  AnomalyTokenSpike,
-				Label: "토큰 급증",
-				Details: fmt.Sprintf("비캐시 토큰 %s (중앙값 %s, 평균 %s의 %.1f배)", humanTokens(nc),
-					humanTokens(int64(median)), humanTokens(int64(mean)), float64(nc)/baseline),
+				Code:    AnomalyTokenSpike,
+				Label:   "토큰 급증",
+				Details: tokenSpikeDetails(nc, median, mean),
 			})
 		}
 		if b.Errors >= highErrorsThreshold {
@@ -55,6 +57,22 @@ func DetectAnomalies(blocks []protocol.WorkBlock, seoul *time.Location) {
 			})
 		}
 	}
+}
+
+// tokenSpikeDetails names each baseline's own multiplier. A single ratio
+// computed against the median must not be written as if it also applied to
+// the mean (1.3M / 368.7k is ~3.5x, not the median's ~17x).
+func tokenSpikeDetails(nc int64, median, mean float64) string {
+	return fmt.Sprintf("비캐시 토큰 %s (%s, %s)", humanTokens(nc),
+		baselinePhrase("중앙값", median, nc), baselinePhrase("평균", mean, nc))
+}
+
+func baselinePhrase(name string, base float64, n int64) string {
+	if base <= 0 {
+		return name + " 없음"
+	}
+	shown := int64(math.Round(base))
+	return fmt.Sprintf("%s %s의 %.1f배", name, humanTokens(shown), float64(n)/base)
 }
 
 func tokenBaseline(blocks []protocol.WorkBlock) (median, mean float64) {
