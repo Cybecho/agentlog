@@ -98,4 +98,26 @@ let threw = false;
 try { api.safeTZ(function () { throw new Error('nope'); }); } catch (e) { threw = true; }
 assert(!threw, 'safeTZ leaked an exception');
 
+assert(api.tokenLabel({ tokens_known: false, tokens: { input: 0 } }) === '토큰 미집계', 'zero token label');
+assert(api.tokenLabel({ tokens_known: true, tokens: { input: 1200 } }) === '1.2K tokens', 'known tokens');
+assert(api.tokenSumLabel({ input: 0 }) === '토큰 미집계', 'sum label');
+assert(api.activityBits({ project: 'grokbot/빌더 봇', tokens_known: false, file_count: 0 }, { project: true }) === 'grokbot/빌더 봇 · 토큰 미집계',
+  'identity + unmetered ' + api.activityBits({ project: 'grokbot/빌더 봇', tokens_known: false, file_count: 0 }, { project: true }));
+assert(api.activityBits({ tokens_known: false, file_count: 0 }, {}).indexOf('0파일') < 0, 'no 0파일');
+assert(api.activityBits({ tokens_known: false, file_count: 26 }, {}).indexOf('26파일') === 0, 'file count kept');
+assert(api.projectName('grokbot/빌더 봇') === 'grokbot/빌더 봇', 'project label keeps prefix');
+assert(api.pct(-1) === '-', 'unknown rate');
+assert(api.pct(0) === '0.0%', 'real zero rate');
+assert(api.sharePath('timeline', { date: '2026-12-10' }).indexOf('q=') < 0, 'timeline link drops a journal search');
+assert(api.sharePath('journal', { date: '2026-12-10', q: 'CMMC' }).indexOf('q=CMMC') >= 0, 'journal keeps its own search');
+assert(decodeURIComponent(api.sharePath('projects', { project: 'grokbot/빌더 봇' })).indexOf('grokbot/빌더 봇') >= 0, 'share link keeps bot identity');
+
+api.setCollectors([
+  { id: 'abc12345', hostname: 'localhost.localdomain' },
+  { id: 'def67890', hostname: 'localhost.localdomain', last_ip: '203.0.113.10' }
+]);
+var left = api.deviceDisplayName({ id: 'abc12345', hostname: 'localhost.localdomain' });
+var right = api.deviceDisplayName({ id: 'def67890', hostname: 'localhost.localdomain', last_ip: '203.0.113.10' });
+assert(left !== right && left.indexOf('abc123') >= 0 && right.indexOf('203.0.113.10') >= 0, 'device names ' + left + ' / ' + right);
+
 console.log('ui logic ok');

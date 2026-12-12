@@ -120,6 +120,13 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/views/projects", s.requireAdmin(s.handleProjectsView))
 	m.HandleFunc("GET /api/v1/export", s.requireAdmin(s.handleExport))
 	m.HandleFunc("POST /api/v1/blocks/{block_id}/resummarize", s.requireAdmin(s.handleResummarize))
+	m.HandleFunc("PUT /api/v1/blocks/{block_id}/outcome", s.requireAdmin(s.handleSetOutcome))
+	m.HandleFunc("GET /api/v1/anomalies", s.requireAdmin(s.handleAnomalies))
+	m.HandleFunc("PUT /api/v1/anomalies/triage", s.requireAdmin(s.handleTriage))
+	m.HandleFunc("GET /api/v1/search", s.requireAdmin(s.handleSearch))
+	m.HandleFunc("POST /api/v1/llm/test", s.requireAdmin(s.handleLLMTest))
+	m.HandleFunc("POST /api/v1/llm/batch", s.requireAdmin(s.handleLLMBatch))
+	m.HandleFunc("POST /api/v1/llm/ask", s.requireAdmin(s.handleLLMAsk))
 
 	m.HandleFunc("GET /api/v1/settings", s.requireAdmin(s.handleGetSettings))
 	m.HandleFunc("PUT /api/v1/settings", s.requireAdmin(s.handlePutSettings))

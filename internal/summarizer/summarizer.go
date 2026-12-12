@@ -155,12 +155,48 @@ type chatRequest struct {
 }
 
 type chatResponse struct {
+	Model   string `json:"model"`
 	Choices []struct {
 		Message chatMessage `json:"message"`
 	} `json:"choices"`
+	Usage struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
+}
+
+// DefaultSystemPrompt is the prompt used when the custom field is blank.
+func DefaultSystemPrompt() string { return defaultSystemPrompt }
+
+// TestResult is the outcome of a connectivity check against the configured endpoint.
+type TestResult struct {
+	OK               bool   `json:"ok"`
+	Model            string `json:"model,omitempty"`
+	LatencyMS        int64  `json:"latency_ms"`
+	Message          string `json:"message"`
+	PromptTokens     int    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int    `json:"completion_tokens,omitempty"`
+}
+
+// BatchResult reports one slice of a manual summary backfill.
+type BatchResult struct {
+	Processed int      `json:"processed"`
+	Succeeded int      `json:"succeeded"`
+	Failed    int      `json:"failed"`
+	Remaining int      `json:"remaining"`
+	Errors    []string `json:"errors,omitempty"`
+}
+
+// AskResult is a free-form answer grounded in block evidence.
+type AskResult struct {
+	Answer           string `json:"answer"`
+	Model            string `json:"model,omitempty"`
+	Blocks           int    `json:"blocks"`
+	PromptTokens     int    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int    `json:"completion_tokens,omitempty"`
 }
 
 type llmOutput struct {
@@ -248,11 +284,158 @@ func (s *Summarizer) call(ctx context.Context, cfg protocol.LLMConfig, b protoco
 	if len(cr.Choices) == 0 {
 		return "", "", errors.New("summarizer: empty choices")
 	}
+	model := cr.Model
+	if model == "" {
+		model = cfg.Model
+	}
+	_ = s.repo.AddLLMUsage(ctx, "summary", model, cr.Usage.PromptTokens, cr.Usage.CompletionTokens, s.now().Unix())
 	out, err := parseOutput(cr.Choices[0].Message.Content)
 	if err != nil {
 		return "", "", err
 	}
 	return out.Summary, out.Notes, nil
+}
+
+// postChat sends one chat completion and returns the assistant text plus token usage.
+func (s *Summarizer) postChat(ctx context.Context, cfg protocol.LLMConfig, system, user string) (string, chatResponse, error) {
+	body, err := json.Marshal(chatRequest{
+		Model:       cfg.Model,
+		Temperature: 0.2,
+		Messages: []chatMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: user},
+		},
+	})
+	if err != nil {
+		return "", chatResponse{}, err
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", chatResponse{}, fmt.Errorf("summarizer: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if key := strings.TrimSpace(cfg.APIKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return "", chatResponse{}, fmt.Errorf("summarizer: request: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return "", chatResponse{}, fmt.Errorf("summarizer: read response: %w", err)
+	}
+	if resp.StatusCode/100 != 2 {
+		return "", chatResponse{}, fmt.Errorf("summarizer: http %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 200))
+	}
+	var cr chatResponse
+	if err := json.Unmarshal(raw, &cr); err != nil {
+		return "", chatResponse{}, fmt.Errorf("summarizer: decode response: %w", err)
+	}
+	if cr.Error != nil && cr.Error.Message != "" {
+		return "", cr, fmt.Errorf("summarizer: api error: %s", cr.Error.Message)
+	}
+	if len(cr.Choices) == 0 || strings.TrimSpace(cr.Choices[0].Message.Content) == "" {
+		return "", cr, errors.New("summarizer: empty choices")
+	}
+	if cr.Model == "" {
+		cr.Model = cfg.Model
+	}
+	return cr.Choices[0].Message.Content, cr, nil
+}
+
+func llmReady(cfg protocol.LLMConfig) error {
+	if strings.TrimSpace(cfg.BaseURL) == "" || strings.TrimSpace(cfg.Model) == "" {
+		return ErrDisabled
+	}
+	return nil
+}
+
+// Test checks that the configured endpoint accepts a tiny chat completion.
+func (s *Summarizer) Test(ctx context.Context, cfg protocol.LLMConfig) (TestResult, error) {
+	start := time.Now()
+	res := TestResult{Model: cfg.Model}
+	if err := llmReady(cfg); err != nil {
+		res.Message = "Base URL과 Model이 필요합니다"
+		return res, err
+	}
+	content, cr, err := s.postChat(ctx, cfg, "Reply with exactly: ok", "ping")
+	res.LatencyMS = time.Since(start).Milliseconds()
+	res.Model = cr.Model
+	res.PromptTokens = cr.Usage.PromptTokens
+	res.CompletionTokens = cr.Usage.CompletionTokens
+	if err != nil {
+		res.Message = err.Error()
+		return res, err
+	}
+	res.OK = true
+	res.Message = "연결되었습니다 (" + truncate(strings.TrimSpace(content), 80) + ")"
+	return res, nil
+}
+
+// Ask answers a question from evidence the caller already assembled.
+func (s *Summarizer) Ask(ctx context.Context, cfg protocol.LLMConfig, system, user string) (AskResult, error) {
+	if err := llmReady(cfg); err != nil {
+		return AskResult{}, err
+	}
+	content, cr, err := s.postChat(ctx, cfg, system, user)
+	if err != nil {
+		return AskResult{}, err
+	}
+	return AskResult{
+		Answer: strings.TrimSpace(content), Model: cr.Model,
+		PromptTokens: cr.Usage.PromptTokens, CompletionTokens: cr.Usage.CompletionTokens,
+	}, nil
+}
+
+// Batch summarizes blocks in [from, to) that do not yet have an LLM summary.
+// limit bounds one request so the UI can show progress and call again.
+func (s *Summarizer) Batch(ctx context.Context, from, to time.Time, limit int) (BatchResult, error) {
+	st, err := s.repo.GetSettings(ctx)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	if err := llmReady(st.LLM); err != nil {
+		return BatchResult{}, err
+	}
+	if limit < 1 || limit > 20 {
+		limit = 10
+	}
+	resp, err := s.engine.Compute(ctx, blocks.Query{
+		FromTS: from.Unix(), ToTS: to.Unix(), IdleGapMin: st.IdleGapMinutes, Timezone: st.Timezone,
+	})
+	if err != nil {
+		return BatchResult{}, err
+	}
+	var pending []protocol.WorkBlock
+	for _, b := range resp.Blocks {
+		if b.LLMStatus == protocol.LLMStatusNone || b.LLMStatus == "" {
+			pending = append(pending, b)
+		}
+	}
+	var out BatchResult
+	for _, b := range pending {
+		if out.Processed >= limit || ctx.Err() != nil {
+			break
+		}
+		out.Processed++
+		if _, err := s.SummarizeBlock(ctx, b); err != nil {
+			out.Failed++
+			if len(out.Errors) < 5 {
+				out.Errors = append(out.Errors, b.BlockID+": "+truncate(err.Error(), 160))
+			}
+		} else {
+			out.Succeeded++
+		}
+	}
+	out.Remaining = len(pending) - out.Processed
+	if out.Remaining < 0 {
+		out.Remaining = 0
+	}
+	return out, nil
 }
 
 // parseOutput extracts {"summary","notes"} from model content, tolerating

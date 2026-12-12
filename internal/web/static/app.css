@@ -599,6 +599,16 @@ button.heat:hover { opacity: .8; }
   .explorer { grid-template-columns: minmax(0, 1fr); }
   .week-main { border-right: 0; border-bottom: 1px solid var(--outline-variant); }
 }
+.skeleton { min-height: 4rem; }
+.filter-banner { display: flex; flex-wrap: wrap; gap: var(--sm); align-items: center; padding: 0 var(--page) var(--sm); }
+.global-search { position: relative; min-width: 220px; }
+.search-pop { position: absolute; z-index: 20; top: 100%; left: 0; right: 0; background: var(--surface-high); border: 1px solid var(--outline-variant); padding: var(--sm); display: flex; flex-direction: column; gap: var(--xs); max-height: 280px; overflow: auto; }
+.search-hit, .compare-row { text-align: left; background: transparent; color: inherit; border: 0; padding: var(--xs) 0; }
+.compare-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 2fr) auto; gap: var(--sm); align-items: center; width: 100%; }
+.compare-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alert-banner { margin: 0; padding: var(--sm) var(--md); border: 1px solid var(--error); color: var(--error); }
+.trend-item { background: transparent; color: inherit; border: 0; cursor: pointer; }
+
 @media (max-width: 1023px) {
   .app { flex-direction: column; }
   .mobile-header { display: flex; align-items: center; justify-content: space-between; padding: var(--md) var(--lg); background: var(--surface-low); border-bottom: 1px solid var(--outline-variant); }

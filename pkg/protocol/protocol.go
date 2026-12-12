@@ -41,6 +41,43 @@ const (
 	LLMStatusFailed  = "failed"
 )
 
+// Work outcome for a rolled-up block. Explicit values from ingest or the UI
+// win; otherwise the server infers one from tool errors and whether the
+// block is still inside the idle gap.
+const (
+	OutcomeCompleted  = "completed"
+	OutcomeFailed     = "failed"
+	OutcomeIncomplete = "incomplete"
+)
+
+// Anomaly triage states. The UI labels are 미확인·확인·해결·묵음.
+const (
+	TriageOpen         = "open"
+	TriageAcknowledged = "acknowledged"
+	TriageResolved     = "resolved"
+	TriageMuted        = "muted"
+)
+
+// ValidOutcome reports whether s is a persisted work outcome.
+func ValidOutcome(s string) bool {
+	switch s {
+	case OutcomeCompleted, OutcomeFailed, OutcomeIncomplete:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidTriage reports whether s is a persisted anomaly triage state.
+func ValidTriage(s string) bool {
+	switch s {
+	case TriageOpen, TriageAcknowledged, TriageResolved, TriageMuted:
+		return true
+	default:
+		return false
+	}
+}
+
 // TokenUsage stores model token counters for an event, session, or rolled-up work block.
 type TokenUsage struct {
 	Input      int64 `json:"input"`
@@ -92,6 +129,7 @@ type SessionMeta struct {
 	ParserVersion  string          `json:"parser_version"`
 	Project        string          `json:"project,omitempty"`
 	Title          string          `json:"title,omitempty"`
+	Outcome        string          `json:"outcome,omitempty"` // completed | failed | incomplete; empty = infer
 	Gateway        string          `json:"gateway,omitempty"`
 	StartedAt      int64           `json:"started_at"`
 	LastActivityAt int64           `json:"last_activity_at"`
@@ -265,6 +303,7 @@ type AnomalyFlag struct {
 	Code    string `json:"code"`
 	Label   string `json:"label"`
 	Details string `json:"details,omitempty"`
+	State   string `json:"state,omitempty"` // open | acknowledged | resolved | muted
 }
 
 // WorkBlock is a deterministically computed work interval after rolling up child threads into their parent.
@@ -280,6 +319,10 @@ type WorkBlock struct {
 	Gateways       []string       `json:"gateways,omitempty"`
 	Project        string         `json:"project,omitempty"`
 	Title          string         `json:"title,omitempty"`
+	Outcome        string         `json:"outcome,omitempty"`
+	OutcomeSource  string         `json:"outcome_source,omitempty"` // explicit | inferred
+	TokensKnown    bool           `json:"tokens_known"`
+	FileCount      int            `json:"file_count"`
 	StartTS        int64          `json:"start_ts"`
 	EndTS          int64          `json:"end_ts"`
 	DurationSec    int64          `json:"duration_sec"`
@@ -311,6 +354,53 @@ type DashboardSummary struct {
 	TokensByAgent map[string]TokenUsage `json:"tokens_by_agent"`
 	Collectors    []CollectorInfo       `json:"collectors"`
 	RecentBlocks  []WorkBlock           `json:"recent_blocks,omitempty"`
+	Alerts        []FleetAlert          `json:"alerts,omitempty"`
+}
+
+// FleetAlert is an actionable warning for the devices page (offline node,
+// outbox backlog, or a high tool-error rate).
+type FleetAlert struct {
+	Kind          string `json:"kind"` // offline | outbox | error_rate
+	Severity      string `json:"severity"`
+	CollectorID   string `json:"collector_id,omitempty"`
+	CollectorName string `json:"collector_name,omitempty"`
+	Message       string `json:"message"`
+}
+
+// AnomalyGroup collapses a burst of identical anomaly flags.
+type AnomalyGroup struct {
+	Key         string   `json:"key"`
+	Code        string   `json:"code"`
+	Label       string   `json:"label"`
+	Agent       string   `json:"agent"`
+	Project     string   `json:"project,omitempty"`
+	CollectorID string   `json:"collector_id,omitempty"`
+	Details     string   `json:"details,omitempty"`
+	State       string   `json:"state"`
+	Count       int      `json:"count"`
+	StartTS     int64    `json:"start_ts"`
+	EndTS       int64    `json:"end_ts"`
+	BlockIDs    []string `json:"block_ids"`
+}
+
+// SearchHit is one global-search result.
+type SearchHit struct {
+	BlockID   string `json:"block_id"`
+	Agent     string `json:"agent"`
+	Project   string `json:"project,omitempty"`
+	Title     string `json:"title,omitempty"`
+	StartTS   int64  `json:"start_ts"`
+	EndTS     int64  `json:"end_ts"`
+	Outcome   string `json:"outcome,omitempty"`
+	FileCount int    `json:"file_count"`
+}
+
+// LLMUsageStats is the cumulative recorded usage of the configured endpoint.
+type LLMUsageStats struct {
+	Calls            int      `json:"calls"`
+	PromptTokens     int64    `json:"prompt_tokens"`
+	CompletionTokens int64    `json:"completion_tokens"`
+	Models           []string `json:"models,omitempty"`
 }
 
 // BlocksResponse is returned by GET /api/v1/blocks and /api/v1/journal.
@@ -567,6 +657,7 @@ type ServerSettings struct {
 	DelayedThresholdSec  int       `json:"delayed_threshold_sec"`
 	OfflineThresholdSec  int       `json:"offline_threshold_sec"`
 	OutboxAlertThreshold int       `json:"outbox_alert_threshold"`
+	ErrorRateAlertPct    float64   `json:"error_rate_alert_pct"`
 	LLM                  LLMConfig `json:"llm"`
 }
 
@@ -577,7 +668,8 @@ func DefaultServerSettings() ServerSettings {
 		IdleGapMinutes:       15,
 		DelayedThresholdSec:  120,
 		OfflineThresholdSec:  600,
-		OutboxAlertThreshold: 100,
+		OutboxAlertThreshold: 20,
+		ErrorRateAlertPct:    10,
 		LLM: LLMConfig{
 			Enabled:         false,
 			Schedule:        "hourly",

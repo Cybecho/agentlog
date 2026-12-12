@@ -314,7 +314,7 @@ func (s *Server) handleResummarize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	st, err := s.svc.getSettings(r.Context())
+	st, err := s.svc.settingsView(r.Context())
 	if err != nil {
 		s.writeError(w, r, err)
 		return

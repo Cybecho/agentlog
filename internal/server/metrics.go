@@ -64,7 +64,7 @@ func (sv *service) metrics(ctx context.Context, p blocksParams, daysParam string
 	if err != nil {
 		return protocol.MetricsResponse{}, err
 	}
-	result, err := sv.engine.Compute(ctx, blocks.Query{FromTS: from, ToTS: to, IdleGapMin: gap, Timezone: st.Timezone, CollectorID: strings.TrimSpace(p.Collector), Agent: strings.TrimSpace(p.Agent)})
+	result, err := sv.queryBlocks(ctx, blocks.Query{FromTS: from, ToTS: to, IdleGapMin: gap, Timezone: st.Timezone, CollectorID: strings.TrimSpace(p.Collector), Agent: strings.TrimSpace(p.Agent)}, false)
 	if err != nil {
 		return protocol.MetricsResponse{}, err
 	}
@@ -91,6 +91,15 @@ func cacheRate(t protocol.TokenUsage) float64 {
 		return 0
 	}
 	return math.Round(float64(t.CacheRead)/float64(d)*1000) / 10
+}
+
+// knownCacheRate is -1 when the agent reported no token telemetry, so the UI
+// can show "-" instead of a misleading 0% cache hit.
+func knownCacheRate(t protocol.TokenUsage) float64 {
+	if t.Total() <= 0 {
+		return -1
+	}
+	return cacheRate(t)
 }
 
 // blockSeconds is the shared active-time definition (blocks.ActiveSec):
@@ -183,7 +192,7 @@ func aggregateMetrics(from, to int64, zone string, loc *time.Location, bs []prot
 			seconds[b.CollectorID][t.Hour()] += next - cursor
 			cursor = next
 		}
-		name := strings.TrimSpace(b.Project)
+		name := blocks.ResolveProject(b.Project, b.FilesTouched)
 		if name == "" {
 			name = "(미지정)"
 		}
@@ -205,11 +214,12 @@ func aggregateMetrics(from, to int64, zone string, loc *time.Location, bs []prot
 		out.AvgBlockDurationSec = out.TotalActiveSec / int64(out.TotalBlocks)
 	}
 	out.CacheSavedTokens = out.TotalTokens.CacheRead
-	out.CacheHitRate = cacheRate(out.TotalTokens)
+	out.CacheHitRate = knownCacheRate(out.TotalTokens)
 	if out.TotalToolCalls > 0 {
 		out.ToolSuccessRate = math.Max(0, float64(out.TotalToolCalls-out.TotalErrors)/float64(out.TotalToolCalls)*100)
-	} else if out.TotalErrors == 0 {
-		out.ToolSuccessRate = 100
+	} else {
+		// No tool telemetry: 100% or 0% would be a false reading.
+		out.ToolSuccessRate = -1
 	}
 	sort.Slice(points, func(i, j int) bool {
 		if points[i].ts == points[j].ts {
@@ -225,9 +235,14 @@ func aggregateMetrics(from, to int64, zone string, loc *time.Location, bs []prot
 		}
 	}
 	for _, a := range agents {
-		a.CacheHitRate = cacheRate(a.Tokens)
-		if out.TotalTokens.Total() > 0 {
+		a.CacheHitRate = knownCacheRate(a.Tokens)
+		switch {
+		case out.TotalTokens.Total() > 0:
 			a.SharePct = float64(a.Tokens.Total()) / float64(out.TotalTokens.Total()) * 100
+		case out.TotalActiveSec > 0:
+			a.SharePct = float64(a.ActiveSec) / float64(out.TotalActiveSec) * 100
+		case out.TotalBlocks > 0:
+			a.SharePct = float64(a.Blocks) / float64(out.TotalBlocks) * 100
 		}
 		out.AgentEfficiency = append(out.AgentEfficiency, *a)
 	}

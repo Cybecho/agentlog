@@ -102,4 +102,33 @@ CREATE INDEX IF NOT EXISTS idx_sessions_activity ON sessions(last_activity_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_collector_activity ON sessions(collector_id, last_activity_at);
 CREATE INDEX IF NOT EXISTS idx_usage_events_ts_agg ON usage_events(event_ts, collector_id, agent, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens);
 `,
+	// v5: block outcome overrides, anomaly triage, LLM usage, session outcome.
+	// ALTER is applied once (schema_migrations). New tables use IF NOT EXISTS
+	// so a partially applied file is safe to retry only via a new version.
+	`
+ALTER TABLE sessions ADD COLUMN outcome TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS block_outcomes (
+	block_id   TEXT PRIMARY KEY,
+	outcome    TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS anomaly_triage (
+	block_id   TEXT NOT NULL,
+	code       TEXT NOT NULL,
+	state      TEXT NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (block_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+	id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+	kind               TEXT NOT NULL DEFAULT '',
+	model              TEXT NOT NULL DEFAULT '',
+	prompt_tokens      INTEGER NOT NULL DEFAULT 0,
+	completion_tokens  INTEGER NOT NULL DEFAULT 0,
+	created_at         INTEGER NOT NULL
+);
+`,
 }
