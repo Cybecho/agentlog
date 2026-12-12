@@ -19,7 +19,7 @@ func DetectAnomalies(blocks []protocol.WorkBlock, seoul *time.Location) {
 	if seoul == nil {
 		seoul = loadLocation(DefaultTimezone)
 	}
-	median, mean := tokenBaseline(blocks)
+	median, mean, known := tokenBaseline(blocks)
 	baseline := median
 	if baseline <= 0 {
 		baseline = mean
@@ -35,7 +35,8 @@ func DetectAnomalies(blocks []protocol.WorkBlock, seoul *time.Location) {
 			})
 		}
 		nc := b.Tokens.NonCacheTotal()
-		if len(blocks) > 1 && nc >= tokenSpikeMinimum && baseline > 0 && float64(nc) > tokenSpikeMultiplier*baseline {
+		// Blocks with no token telemetry are not a baseline and are not spikes.
+		if known > 1 && b.Tokens.Total() > 0 && nc >= tokenSpikeMinimum && baseline > 0 && float64(nc) > tokenSpikeMultiplier*baseline {
 			b.Anomalies = append(b.Anomalies, protocol.AnomalyFlag{
 				Code:    AnomalyTokenSpike,
 				Label:   "토큰 급증",
@@ -75,24 +76,28 @@ func baselinePhrase(name string, base float64, n int64) string {
 	return fmt.Sprintf("%s %s의 %.1f배", name, humanTokens(shown), float64(n)/base)
 }
 
-func tokenBaseline(blocks []protocol.WorkBlock) (median, mean float64) {
-	if len(blocks) == 0 {
-		return 0, 0
-	}
-	vals := make([]int64, len(blocks))
+func tokenBaseline(blocks []protocol.WorkBlock) (median, mean float64, known int) {
+	vals := make([]int64, 0, len(blocks))
 	var sum float64
-	for i, b := range blocks {
-		vals[i] = b.Tokens.NonCacheTotal()
-		sum += float64(vals[i])
+	for _, b := range blocks {
+		if b.Tokens.Total() == 0 {
+			continue
+		}
+		nc := b.Tokens.NonCacheTotal()
+		vals = append(vals, nc)
+		sum += float64(nc)
+	}
+	known = len(vals)
+	if known == 0 {
+		return 0, 0, 0
 	}
 	sort.Slice(vals, func(i, j int) bool { return vals[i] < vals[j] })
-	n := len(vals)
-	if n%2 == 1 {
-		median = float64(vals[n/2])
+	if known%2 == 1 {
+		median = float64(vals[known/2])
 	} else {
-		median = float64(vals[n/2-1]+vals[n/2]) / 2
+		median = float64(vals[known/2-1]+vals[known/2]) / 2
 	}
-	return median, sum / float64(n)
+	return median, sum / float64(known), known
 }
 
 // nightOverlapSec returns how many seconds of [start,end] fall within

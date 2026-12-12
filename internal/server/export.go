@@ -125,7 +125,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := s.engine.Compute(r.Context(), blocks.Query{
+	resp, err := s.svc.queryBlocks(r.Context(), blocks.Query{
 		FromTS:      from,
 		ToTS:        to,
 		IdleGapMin:  gap,
@@ -134,7 +134,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		Agent:       strings.TrimSpace(p.Agent),
 		Project:     p.Project,
 		Q:           p.Q,
-	})
+	}, false)
 	if err != nil {
 		s.writeError(w, r, err)
 		return

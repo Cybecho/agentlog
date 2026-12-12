@@ -142,7 +142,7 @@ func (sv *service) viewJSON(ctx context.Context, kind viewKind, p viewParams) (*
 		var res protocol.BlocksResponse
 		var err error
 		if live {
-			res, err = sv.engine.Compute(ctx, q)
+			res, err = sv.queryBlocks(ctx, q, false)
 		} else {
 			res, err = sv.computeBlocks(ctx, q)
 		}
@@ -187,6 +187,7 @@ func cleanProject(s string) string {
 // trailing slashes, and home directories (/home/<u>, /Users/<u>, /root,
 // C:/Users/<u>) folded into "~" so the same repo lines up across machines.
 func normalizePath(p string) string {
+	p = blocks.CleanFilePath(p)
 	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
 	for strings.Contains(p, "//") {
 		p = strings.ReplaceAll(p, "//", "/")
@@ -328,10 +329,7 @@ func inferProjectFromFiles(files []string) string {
 // normalizeProject returns the cleaned project name of b, inferring it from
 // touched files when missing, or unspecifiedProject.
 func normalizeProject(b protocol.WorkBlock) string {
-	p := cleanProject(b.Project)
-	if p == "" || p == "." || p == "/" {
-		p = inferProjectFromFiles(b.FilesTouched)
-	}
+	p := blocks.ResolveProject(cleanProject(b.Project), b.FilesTouched)
 	if p == "" {
 		return unspecifiedProject
 	}
@@ -647,7 +645,7 @@ func groupProjects(vd viewData, merge bool) []protocol.ProjectSummary {
 		s := a.sum
 		s.Collectors = infraRefs(a.colSec, vd.refs)
 		s.Agents = sortedSet(a.agents)
-		s.CacheHitRate = cacheRate(s.TotalTokens)
+		s.CacheHitRate = knownCacheRate(s.TotalTokens)
 		s.TopFolders = topFolders(a.folders, vd.refs, projectTopFoldersLimit)
 		sortBlocksByStart(s.Blocks)
 		out = append(out, s)

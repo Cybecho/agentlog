@@ -404,8 +404,8 @@ func batchExec(ctx context.Context, x execer, query string, n int) (func(args ..
 }
 
 const upsertSessionSQL = `INSERT INTO sessions(collector_id, agent, thread_id, parent_ref, source_seq,
-	parser_version, project, title, gateway, started_at, last_activity_at, evidence_json, updated_at)
-	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+	parser_version, project, title, gateway, started_at, last_activity_at, evidence_json, outcome, updated_at)
+	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(collector_id, agent, thread_id) DO UPDATE SET
 		parent_ref = excluded.parent_ref,
 		source_seq = excluded.source_seq,
@@ -416,6 +416,7 @@ const upsertSessionSQL = `INSERT INTO sessions(collector_id, agent, thread_id, p
 		started_at = excluded.started_at,
 		last_activity_at = excluded.last_activity_at,
 		evidence_json = excluded.evidence_json,
+		outcome = CASE WHEN excluded.outcome <> '' THEN excluded.outcome ELSE sessions.outcome END,
 		updated_at = excluded.updated_at
 	WHERE excluded.source_seq >= sessions.source_seq`
 
@@ -434,7 +435,7 @@ func upsertSessions(ctx context.Context, x execer, collectorID string, sessions 
 		}
 		res, err := exec(collectorID, m.Agent, m.ThreadID, m.ParentRef,
 			m.SourceSeq, m.ParserVersion, m.Project, m.Title, m.Gateway, m.StartedAt, m.LastActivityAt,
-			mustJSON(m.Evidence), now)
+			mustJSON(m.Evidence), normalizeOutcome(m.Outcome), now)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -563,7 +564,7 @@ func (s *SQLiteStore) Ingest(ctx context.Context, collectorID string, hb *protoc
 // ---------------------------------------------------------------- queries
 
 const sessionCols = `collector_id, agent, thread_id, parent_ref, source_seq, parser_version, project, title,
-		gateway, started_at, last_activity_at, evidence_json`
+		gateway, started_at, last_activity_at, evidence_json, outcome`
 
 func scanSessions(rows *sql.Rows, out []protocol.SessionMeta) ([]protocol.SessionMeta, error) {
 	defer rows.Close()
@@ -571,7 +572,7 @@ func scanSessions(rows *sql.Rows, out []protocol.SessionMeta) ([]protocol.Sessio
 		var m protocol.SessionMeta
 		var ev string
 		if err := rows.Scan(&m.CollectorID, &m.Agent, &m.ThreadID, &m.ParentRef, &m.SourceSeq,
-			&m.ParserVersion, &m.Project, &m.Title, &m.Gateway, &m.StartedAt, &m.LastActivityAt, &ev); err != nil {
+			&m.ParserVersion, &m.Project, &m.Title, &m.Gateway, &m.StartedAt, &m.LastActivityAt, &ev, &m.Outcome); err != nil {
 			return nil, err
 		}
 		m.Schema = protocol.SchemaVersion

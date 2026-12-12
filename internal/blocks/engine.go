@@ -408,6 +408,7 @@ func buildBlock(gk groupKey, evs []protocol.UsageEvent, sm map[sessionKey]protoc
 	gateways := map[string]bool{}
 	sessTools := map[string]int{}
 	sessErrors := 0
+	explicitOutcome := ""
 	for _, t := range ordered {
 		s, ok := sm[sessionKey{gk.collector, gk.agent, t}]
 		if !ok {
@@ -419,6 +420,7 @@ func buildBlock(gk groupKey, evs []protocol.UsageEvent, sm map[sessionKey]protoc
 		if b.Title == "" {
 			b.Title = s.Title
 		}
+		explicitOutcome = PreferOutcome(explicitOutcome, s.Outcome)
 		if b.GitBranch == "" {
 			b.GitBranch = s.Evidence.GitBranch
 		}
@@ -426,7 +428,7 @@ func buildBlock(gk groupKey, evs []protocol.UsageEvent, sm map[sessionKey]protoc
 			gateways[s.Gateway] = true
 		}
 		for _, f := range s.Evidence.FilesTouched {
-			if f = strings.TrimSpace(f); f != "" {
+			if f = CleanFilePath(f); f != "" {
 				files[f] = true
 			}
 		}
@@ -447,6 +449,12 @@ func buildBlock(gk groupKey, evs []protocol.UsageEvent, sm map[sessionKey]protoc
 	if b.Errors == 0 {
 		b.Errors = sessErrors
 	}
+	b.Project = ResolveProject(b.Project, sortedKeys(files))
+	b.Title = CleanTitle(b.Title, b.Snippets)
+	b.FilesTouched = sortedKeys(files)
+	b.FileCount = len(b.FilesTouched)
+	b.TokensKnown = b.Tokens.Total() > 0
+	b.Outcome, b.OutcomeSource = InferOutcome(explicitOutcome, b.Errors, ToolCalls(b.Tools), false)
 	b.EvidenceHash = EvidenceHash(b)
 	b.RuleSummary = RuleSummary(b, loc)
 	return b
@@ -511,7 +519,11 @@ func RuleSummary(b protocol.WorkBlock, loc *time.Location) string {
 	// LLM summaries.
 	fmt.Fprintf(&sb, "%s 작업 %s", b.Agent, DisplayDuration(b.StartTS, b.EndTS, loc))
 	parts := []string{fmt.Sprintf("이벤트 %d건", b.EventCount)}
-	parts = append(parts, fmt.Sprintf("토큰 %s(비캐시 %s)", humanTokens(b.Tokens.Total()), humanTokens(b.Tokens.NonCacheTotal())))
+	if b.Tokens.Total() == 0 {
+		parts = append(parts, "토큰 미집계")
+	} else {
+		parts = append(parts, fmt.Sprintf("토큰 %s(비캐시 %s)", humanTokens(b.Tokens.Total()), humanTokens(b.Tokens.NonCacheTotal())))
+	}
 	if n := len(b.ChildThreadIDs); n > 0 {
 		parts = append(parts, fmt.Sprintf("하위 스레드 %d개", n))
 	}

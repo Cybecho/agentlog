@@ -105,10 +105,18 @@
             <button type="button" data-range="week" aria-pressed="false">주간</button>
             <button type="button" data-range="month" aria-pressed="false">월간</button>
           </div>
+          <div class="search-box global-search">
+            <span class="icon" aria-hidden="true">search</span>
+            <label class="sr-only" for="global-q">전역 검색</label>
+            <input id="global-q" class="control" type="search" placeholder="블록 · 제목 · 프로젝트 검색" autocomplete="off">
+            <div id="global-results" class="search-pop" hidden></div>
+          </div>
+          <button id="copy-link" class="icon-btn" type="button" aria-label="링크 복사" title="링크 복사"><span class="icon" aria-hidden="true">link</span></button>
           <button id="header-export" class="icon-btn" type="button" data-action="open-export-current" aria-label="추출" title="추출"><span class="icon" aria-hidden="true">download</span></button>
           <button class="icon-btn" type="button" data-action="refresh" aria-label="새로고침" title="새로고침"><span class="icon" aria-hidden="true">refresh</span></button>
         </div>
       </header>
+      <div id="filter-banner" class="filter-banner" hidden></div>
 
       <!-- 캘린더 -->
       <section id="view-calendar" class="view" aria-label="캘린더" hidden>
@@ -194,6 +202,12 @@
               </div>
               <select id="j-collector" class="control" aria-label="기기 필터"><option value="">모든 기기</option></select>
               <select id="j-agent" class="control" aria-label="에이전트 필터"></select>
+              <select id="j-outcome" class="control" aria-label="결과 상태">
+                <option value="">모든 결과</option>
+                <option value="completed">완료</option>
+                <option value="failed">실패</option>
+                <option value="incomplete">미완료</option>
+              </select>
               <input id="j-date" class="control mono" type="date" aria-label="날짜">
             </div>
             <div class="row wrap gap-sm">
@@ -202,6 +216,8 @@
               <button class="btn" data-action="journal-export-csv" type="button">CSV</button>
               <button class="btn" data-action="journal-export-xlsx" type="button">Excel(.xlsx)</button>
               <button class="btn" data-action="open-export-journal" type="button">기간 일괄 추출</button>
+              <button id="journal-batch" class="btn" type="button">요약 일괄 생성</button>
+              <span id="journal-batch-status" class="body-sm muted" aria-live="polite"></span>
             </div>
           </form>
 
@@ -353,6 +369,33 @@
               <div id="metric-chips" class="chip-row"></div>
             </section>
           </div>
+          <div class="bi-row bi-row-half">
+            <section class="panel">
+              <h2 class="title-lg">에이전트별 일간 토큰</h2>
+              <p class="body-sm muted">막대를 누르면 해당 날짜 일지로 이동합니다. 토큰이 없는 날은 미집계입니다.</p>
+              <div id="metric-agent-daily" class="trend"></div>
+            </section>
+            <section class="panel">
+              <h2 class="title-lg">프로젝트 비교</h2>
+              <div id="metric-project-compare" class="stack-sm"></div>
+            </section>
+          </div>
+          <section class="panel">
+            <h2 class="title-lg">이상 징후</h2>
+            <div id="metric-anomalies" class="stack-sm"></div>
+          </section>
+          <section class="panel">
+            <h2 class="title-lg">기간 분석</h2>
+            <form id="ask-form" class="stack-sm">
+              <label class="field">질문
+                <textarea id="ask-q" class="control" rows="3" placeholder="이 기간의 오류나 토큰 변화를 설명해 주세요"></textarea>
+              </label>
+              <div class="row gap-sm">
+                <button id="ask-submit" class="btn btn-primary" type="submit">분석</button>
+                <span id="ask-answer" class="body-sm" aria-live="polite"></span>
+              </div>
+            </form>
+          </section>
         </div>
 
         <div id="analytics-logs" class="page wide" hidden>
@@ -379,6 +422,7 @@
       <section id="view-devices" class="view" aria-label="기기 및 페어링" hidden>
         <div class="page wide">
           <section id="device-status" class="kpi-grid kpi-fleet" aria-label="Fleet 상태"></section>
+          <div id="fleet-alerts" class="stack-sm" hidden></div>
           <section class="stack">
             <h2 class="headline-md">등록된 기기</h2>
             <div id="device-list" class="card-grid-3"></div>
@@ -418,7 +462,9 @@
               <label class="field">기본 idle gap (분)<input class="control mono" name="idle_gap_minutes" type="number" min="5" max="60" required></label>
               <label class="field">지연 임계값 (초)<input class="control mono" name="delayed_threshold_sec" type="number" min="10" required></label>
               <label class="field">오프라인 임계값 (초)<input class="control mono" name="offline_threshold_sec" type="number" min="30" required></label>
-              <label class="field">outbox 경고 임계값 (건)<input class="control mono" name="outbox_alert_threshold" type="number" min="1" required></label>
+              <label class="field">outbox 경고 임계값 (건)<input class="control mono" name="outbox_alert_threshold" type="number" min="0" required></label>
+              <label class="field">오류율 경고 임계값 (%)<input class="control mono" name="error_rate_alert_pct" type="number" min="0" max="100" step="0.1"></label>
+              <p class="body-sm muted">outbox 0이면 백로그 알림을 끕니다. 오프라인 기기는 임계값의 절반(최소 10건)만 쌓여도 수집 경고가 납니다. 기본 outbox 임계값은 20건입니다.</p>
             </fieldset>
             <fieldset class="panel">
               <legend class="title-lg">LLM 요약 (선택, OpenAI-compatible)</legend>
@@ -438,6 +484,12 @@
               </label>
               <label class="check"><input name="llm_include_snippets" type="checkbox"> 스니펫 포함 (정제된 짧은 발췌만 전송)</label>
               <label class="field">커스텀 프롬프트<textarea class="control" name="llm_custom_prompt" rows="4" placeholder="비워두면 기본 프롬프트 사용"></textarea></label>
+              <div id="llm-meta" class="stack-sm"></div>
+              <div class="row gap-sm">
+                <button id="llm-test" class="btn" type="button">연결 테스트</button>
+                <span id="llm-test-result" class="body-sm" aria-live="polite"></span>
+              </div>
+              <label class="field">기본 프롬프트 미리보기<textarea id="llm-default-prompt" class="control" rows="4" readonly></textarea></label>
             </fieldset>
             <div class="row gap-md">
               <button class="btn btn-primary" type="submit">저장</button>

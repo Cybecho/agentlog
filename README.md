@@ -68,6 +68,8 @@ $env:AGENTLOG_CODE="<CODE>"; irm https://agentlog.example.com/install.ps1 | iex
 
 Claude/Codex처럼 세션 파일을 남기지 않는 에이전트는 엣지 스캐너 없이 `agentlog.v2` 페이로드를 `POST /api/v1/ingest`로 보내면 됩니다. `agent`는 허용 목록이 아닙니다. 비어 있지 않은 문자열이면 저장되고, 캘린더·일지·타임라인·프로젝트·통계에서 그 이름으로 집계됩니다. Web UI는 `grokbot`을 필터·배지·런타임 목록에 포함합니다.
 
+7개 서브봇은 모두 `agent: "grokbot"`으로 보내고, 봇 이름은 `project: "grokbot/<bot_name>"`에 그대로 둡니다. 예: `grokbot/Grok Bot`, `grokbot/빌더 봇`, `grokbot/SOS House`, `grokbot/재무 봇`, `grokbot/커리어 봇`, `grokbot/콘텐츠 발행 봇`, `grokbot/시스템선생`. 슬래시는 경로가 아니라 네임스페이스입니다. 서버는 `grokbot/`를 자르거나 `(미지정)`으로 합치지 않습니다. 토큰·도구 텔레메트리가 없으면 카운터를 0으로 두고, 화면에는 `0 tokens` 대신 `토큰 미집계`로 표시합니다. `outcome`은 `completed` / `failed` / `incomplete`이며, 생략하면 서버가 추론합니다.
+
 기기 페어링으로 받은 Bearer 토큰이 필요합니다. `event_ts`, `started_at`, `last_activity_at`는 UTC epoch 초입니다.
 
 ```sh
@@ -77,35 +79,52 @@ curl -sS -X POST "$AGENTLOG_URL/api/v1/ingest" \
   -d @- <<'JSON'
 {
   "schema": "agentlog.v2",
-  "sessions": [{
-    "schema": "agentlog.v2",
-    "agent": "grokbot",
-    "thread_id": "thread-1",
-    "source_seq": 1,
-    "project": "agentlog",
-    "title": "Review the ingest API",
-    "started_at": 1765288920,
-    "last_activity_at": 1765294870
-  }],
-  "events": [{
-    "agent": "grokbot",
-    "thread_id": "thread-1",
-    "source_event_id": "evt-1",
-    "event_ts": 1765294870,
-    "model": "grok-4",
-    "tokens": {
-      "input": 1200,
-      "output": 400,
-      "cache_read": 0,
-      "cache_write": 80,
-      "reasoning": 60
+  "sessions": [
+    {
+      "schema": "agentlog.v2",
+      "agent": "grokbot",
+      "thread_id": "builder-1",
+      "source_seq": 1,
+      "project": "grokbot/빌더 봇",
+      "title": "배포 체크리스트를 정리함",
+      "outcome": "completed",
+      "started_at": 1765288920,
+      "last_activity_at": 1765294870
+    },
+    {
+      "schema": "agentlog.v2",
+      "agent": "grokbot",
+      "thread_id": "finance-1",
+      "source_seq": 1,
+      "project": "grokbot/재무 봇",
+      "title": "이번 주 지출 질의",
+      "outcome": "incomplete",
+      "started_at": 1765290000,
+      "last_activity_at": 1765290300
     }
-  }]
+  ],
+  "events": [
+    {
+      "agent": "grokbot",
+      "thread_id": "builder-1",
+      "source_event_id": "builder-1",
+      "event_ts": 1765294870,
+      "model": "grok-4",
+      "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}
+    },
+    {
+      "agent": "grokbot",
+      "thread_id": "finance-1",
+      "source_event_id": "finance-1",
+      "event_ts": 1765290300,
+      "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}
+    }
+  ]
 }
 JSON
 ```
 
-같은 `source_event_id`를 다시 보내면 그 이벤트가 갱신됩니다. 부모 스레드는 `parent_ref`로 묶고, 서버가 유휴 간격과 로컬 자정을 기준으로 작업 블록을 만듭니다.
+같은 `source_event_id`를 다시 보내면 그 이벤트가 갱신됩니다. 부모 스레드는 `parent_ref`로 묶고, 서버가 유휴 간격과 로컬 자정을 기준으로 작업 블록을 만듭니다. 나머지 서브봇(`grokbot/Grok Bot`, `grokbot/SOS House`, `grokbot/커리어 봇`, `grokbot/콘텐츠 발행 봇`, `grokbot/시스템선생`)도 같은 형식으로 각 `thread_id`와 `project`만 바꿔 보내면 됩니다.
 
 ## 서버 설치
 

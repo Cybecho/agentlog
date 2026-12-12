@@ -17,9 +17,9 @@ func TestAggregateMetrics(t *testing.T) {
 	loc := time.FixedZone("KST", 9*3600)
 	start := time.Date(2026, 12, 10, 9, 30, 0, 0, loc).Unix()
 	bs := []protocol.WorkBlock{
-		{CollectorID: "a", Agent: "codex", Project: "p", StartTS: start, EndTS: start + 3600, DurationSec: 3600, EventCount: 2, Tokens: protocol.TokenUsage{Input: 100, CacheRead: 50, CacheWrite: 50}, Tools: map[string]int{"read": 3}, Errors: 1, Anomalies: []protocol.AnomalyFlag{{Code: "x"}}},
+		{CollectorID: "a", Agent: "codex", Project: "proj", StartTS: start, EndTS: start + 3600, DurationSec: 3600, EventCount: 2, Tokens: protocol.TokenUsage{Input: 100, CacheRead: 50, CacheWrite: 50}, Tools: map[string]int{"read": 3}, Errors: 1, Anomalies: []protocol.AnomalyFlag{{Code: "x"}}},
 		{CollectorID: "b", Agent: "claude", StartTS: start + 1800, EndTS: start + 1800, EventCount: 1, Tokens: protocol.TokenUsage{Input: 100}},
-		{CollectorID: "a", Agent: "codex", Project: "p", StartTS: start + 3600, EndTS: start + 3660, DurationSec: 60},
+		{CollectorID: "a", Agent: "codex", Project: "proj", StartTS: start + 3600, EndTS: start + 3660, DurationSec: 60},
 	}
 	from := time.Date(2026, 12, 9, 0, 0, 0, 0, loc).Unix()
 	to := time.Date(2026, 12, 12, 0, 0, 0, 0, loc).Unix()
@@ -36,7 +36,7 @@ func TestAggregateMetrics(t *testing.T) {
 	if len(m.InfraHourly) != 3 || m.InfraHourly[0].HourlyMinutes[9] != 30 || m.InfraHourly[0].HourlyMinutes[10] != 31 || m.InfraHourly[0].HourlyEvents[9] != 2 {
 		t.Fatalf("infra: %+v", m.InfraHourly)
 	}
-	if len(m.ProjectMetrics) != 2 || m.ProjectMetrics[0].Project != "p" || len(m.AgentEfficiency) != 2 || m.AgentEfficiency[0].CacheHitRate != 25 {
+	if len(m.ProjectMetrics) != 2 || m.ProjectMetrics[0].Project != "proj" || len(m.AgentEfficiency) != 2 || m.AgentEfficiency[0].CacheHitRate != 25 {
 		t.Fatalf("groups: %+v %+v", m.ProjectMetrics, m.AgentEfficiency)
 	}
 }

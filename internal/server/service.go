@@ -163,7 +163,7 @@ func collectorStatus(c store.Collector, st protocol.ServerSettings, now int64) s
 		return protocol.CollectorStatusOffline
 	case c.Paused:
 		return protocol.CollectorStatusPaused
-	case c.LastError != "" || (st.OutboxAlertThreshold > 0 && c.OutboxPending >= st.OutboxAlertThreshold):
+	case c.LastError != "" || outboxAlerts(c, st, now):
 		return protocol.CollectorStatusError
 	}
 	last := max(c.LastHeartbeatAt, c.LastIngestAt)
@@ -179,6 +179,34 @@ func collectorStatus(c store.Collector, st protocol.ServerSettings, now int64) s
 	default:
 		return protocol.CollectorStatusOffline
 	}
+}
+
+// outboxAlerts flags a backlog at the configured threshold. An offline node
+// also warns at half that threshold (at least 10, and never above the
+// threshold) so a queue of 95 items is not ignored when the threshold is 100.
+func outboxAlerts(c store.Collector, st protocol.ServerSettings, now int64) bool {
+	if st.OutboxAlertThreshold <= 0 || c.OutboxPending <= 0 {
+		return false
+	}
+	if c.OutboxPending >= st.OutboxAlertThreshold {
+		return true
+	}
+	floor := st.OutboxAlertThreshold / 2
+	if floor < 10 {
+		floor = 10
+	}
+	if floor > st.OutboxAlertThreshold {
+		floor = st.OutboxAlertThreshold
+	}
+	return heartbeatOffline(c, st, now) && c.OutboxPending >= floor
+}
+
+func heartbeatOffline(c store.Collector, st protocol.ServerSettings, now int64) bool {
+	last := max(c.LastHeartbeatAt, c.LastIngestAt)
+	if last <= 0 {
+		return true
+	}
+	return now-last > int64(st.OfflineThresholdSec)
 }
 
 func dayBounds(t time.Time, loc *time.Location) (int64, int64) {
@@ -436,17 +464,64 @@ func (sv *service) dashboard(ctx context.Context) (protocol.DashboardSummary, er
 		}
 	}
 	now := sv.now()
-	resp, err := sv.engine.Compute(ctx, blocks.Query{
+	resp, err := sv.queryBlocks(ctx, blocks.Query{
 		FromTS: now.Add(-24 * time.Hour).Unix(), ToTS: now.Unix() + 1,
 		IdleGapMin: st.IdleGapMinutes, Timezone: st.Timezone,
-	})
+	}, false)
 	if err != nil {
 		return protocol.DashboardSummary{}, err
 	}
 	for i := len(resp.Blocks) - 1; i >= 0 && len(d.RecentBlocks) < recentBlocksLimit; i-- {
 		d.RecentBlocks = append(d.RecentBlocks, resp.Blocks[i])
 	}
+	d.Alerts = fleetAlerts(infos, st, resp.Blocks, sv.now().Unix())
 	return d, nil
+}
+
+func fleetAlerts(infos []protocol.CollectorInfo, st protocol.ServerSettings, work []protocol.WorkBlock, now int64) []protocol.FleetAlert {
+	var alerts []protocol.FleetAlert
+	for _, c := range infos {
+		if c.Status == protocol.CollectorStatusPending || c.Revoked {
+			continue
+		}
+		raw := store.Collector{Approved: c.Approved, LastHeartbeatAt: c.LastHeartbeatAt, LastIngestAt: c.LastIngestAt, OutboxPending: c.OutboxPending}
+		name := c.Name
+		if name == "" {
+			name = c.ID
+		}
+		if heartbeatOffline(raw, st, now) && c.Status != protocol.CollectorStatusPaused {
+			alerts = append(alerts, protocol.FleetAlert{
+				Kind: "offline", Severity: "warning", CollectorID: c.ID, CollectorName: name,
+				Message: name + " 기기가 오프라인입니다",
+			})
+		}
+		if outboxAlerts(raw, st, now) {
+			alerts = append(alerts, protocol.FleetAlert{
+				Kind: "outbox", Severity: "warning", CollectorID: c.ID, CollectorName: name,
+				Message: fmt.Sprintf("%s outbox 미전송 %d건 (경고 임계 %d건)", name, c.OutboxPending, st.OutboxAlertThreshold),
+			})
+		}
+	}
+	if st.ErrorRateAlertPct > 0 {
+		calls, errs := 0, 0
+		for _, b := range work {
+			calls += blocks.ToolCalls(b.Tools)
+			errs += b.Errors
+		}
+		if calls > 0 {
+			rate := float64(errs) / float64(calls) * 100
+			if rate >= st.ErrorRateAlertPct {
+				alerts = append(alerts, protocol.FleetAlert{
+					Kind: "error_rate", Severity: "warning",
+					Message: fmt.Sprintf("최근 24시간 도구 오류율 %.1f%% (임계 %.1f%%)", rate, st.ErrorRateAlertPct),
+				})
+			}
+		}
+	}
+	if alerts == nil {
+		alerts = []protocol.FleetAlert{}
+	}
+	return alerts
 }
 
 type blocksParams struct {
@@ -550,16 +625,81 @@ func blocksCacheKey(q blocks.Query) string {
 		q.CollectorID, q.Agent, strings.ToLower(q.Project), strings.ToLower(q.Q))
 }
 
-// computeBlocks runs the engine through the response cache. The returned
-// value is shared with the cache and must not be mutated.
-func (sv *service) computeBlocks(ctx context.Context, q blocks.Query) (protocol.BlocksResponse, error) {
+// queryBlocks runs the engine and overlays persisted outcome overrides and
+// anomaly triage. cache stores the decorated response; callers must not mutate it.
+func (sv *service) queryBlocks(ctx context.Context, q blocks.Query, useCache bool) (protocol.BlocksResponse, error) {
+	compute := func() (protocol.BlocksResponse, error) {
+		resp, err := sv.engine.Compute(ctx, q)
+		if err != nil {
+			return protocol.BlocksResponse{}, err
+		}
+		if err := sv.applyBlockMeta(ctx, &resp); err != nil {
+			return protocol.BlocksResponse{}, err
+		}
+		return resp, nil
+	}
+	if !useCache {
+		return compute()
+	}
 	v, err := sv.cached("blocks|"+blocksCacheKey(q), sv.blockViewTTL(), func() (any, error) {
-		return sv.engine.Compute(ctx, q)
+		return compute()
 	})
 	if err != nil {
 		return protocol.BlocksResponse{}, err
 	}
 	return v.(protocol.BlocksResponse), nil
+}
+
+// computeBlocks runs the engine through the response cache. The returned
+// value is shared with the cache and must not be mutated.
+func (sv *service) computeBlocks(ctx context.Context, q blocks.Query) (protocol.BlocksResponse, error) {
+	return sv.queryBlocks(ctx, q, true)
+}
+
+func (sv *service) applyBlockMeta(ctx context.Context, resp *protocol.BlocksResponse) error {
+	ids := make([]string, len(resp.Blocks))
+	for i, b := range resp.Blocks {
+		ids[i] = b.BlockID
+	}
+	outcomes, err := sv.repo.GetBlockOutcomes(ctx, ids)
+	if err != nil {
+		return err
+	}
+	triage, err := sv.repo.GetAnomalyTriage(ctx, ids)
+	if err != nil {
+		return err
+	}
+	now := sv.now().Unix()
+	gap := int64(resp.IdleGapMin) * 60
+	if gap <= 0 {
+		gap = int64(blocks.DefaultIdleGapMinutes) * 60
+	}
+	anomalies := make([]protocol.WorkBlock, 0)
+	for i := range resp.Blocks {
+		b := &resp.Blocks[i]
+		b.FileCount = len(b.FilesTouched)
+		b.TokensKnown = b.Tokens.Total() > 0
+		explicit := ""
+		if b.OutcomeSource == "explicit" {
+			explicit = b.Outcome
+		}
+		if ov, ok := outcomes[b.BlockID]; ok && protocol.ValidOutcome(ov) {
+			explicit = ov
+		}
+		b.Outcome, b.OutcomeSource = blocks.InferOutcome(explicit, b.Errors, blocks.ToolCalls(b.Tools), blocks.BlockOpen(b.EndTS, now, gap))
+		for j := range b.Anomalies {
+			st := triage[blocks.TriageKey(b.BlockID, b.Anomalies[j].Code)]
+			if !protocol.ValidTriage(st) {
+				st = protocol.TriageOpen
+			}
+			b.Anomalies[j].State = st
+		}
+		if len(b.Anomalies) > 0 {
+			anomalies = append(anomalies, *b)
+		}
+	}
+	resp.Anomalies = anomalies
+	return nil
 }
 
 func (sv *service) blocks(ctx context.Context, p blocksParams) (protocol.BlocksResponse, error) {
@@ -811,6 +951,9 @@ func validateSettings(st protocol.ServerSettings) error {
 	}
 	if st.OutboxAlertThreshold < 0 {
 		return errBadRequest("outbox_alert_threshold must be >= 0")
+	}
+	if st.ErrorRateAlertPct < 0 || st.ErrorRateAlertPct > 100 {
+		return errBadRequest("error_rate_alert_pct must be between 0 and 100")
 	}
 	switch st.LLM.Schedule {
 	case "hourly", "daily", "manual":

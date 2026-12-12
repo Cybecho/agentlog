@@ -145,6 +145,16 @@ type Repository interface {
 	GetBlockSummaries(ctx context.Context, blockIDs []string) (map[string]BlockSummary, error)
 	UpsertBlockSummary(ctx context.Context, s BlockSummary) error
 
+	// Block outcome overrides and anomaly triage. An empty outcome deletes the override.
+	GetBlockOutcomes(ctx context.Context, blockIDs []string) (map[string]string, error)
+	UpsertBlockOutcome(ctx context.Context, blockID, outcome string, now int64) error
+	// GetAnomalyTriage returns state keyed by blockID+"\t"+code.
+	GetAnomalyTriage(ctx context.Context, blockIDs []string) (map[string]string, error)
+	UpsertAnomalyTriage(ctx context.Context, blockID, code, state string, now int64) error
+
+	AddLLMUsage(ctx context.Context, kind, model string, promptTokens, completionTokens int, now int64) error
+	LLMUsageTotals(ctx context.Context) (protocol.LLMUsageStats, error)
+
 	// Settings
 	GetSettings(ctx context.Context) (protocol.ServerSettings, error)
 	SaveSettings(ctx context.Context, s protocol.ServerSettings) error

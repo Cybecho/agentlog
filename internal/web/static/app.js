@@ -152,7 +152,11 @@
   }
   function fmtHours(sec) { return ((Number(sec) || 0) / 3600).toFixed(1) + '시간'; }
   function fmtH(sec) { return ((Number(sec) || 0) / 3600).toFixed(1) + 'h'; }
-  function pct(n) { return (Number(n) || 0).toFixed(1) + '%'; }
+  function pct(n) {
+    n = Number(n);
+    if (!isFinite(n) || n < 0) return '-';
+    return n.toFixed(1) + '%';
+  }
 
   function tz() { return (state.settings && state.settings.timezone) || 'Asia/Seoul'; }
   var partsCache = {};
@@ -297,6 +301,37 @@
     var d = (t.input || 0) + (t.cache_read || 0) + (t.cache_write || 0);
     return d > 0 ? (t.cache_read || 0) / d * 100 : 0;
   }
+  function tokensKnown(b) {
+    if (b && typeof b.tokens_known === 'boolean') return b.tokens_known;
+    return totalTokens((b && b.tokens) || b) > 0;
+  }
+  function tokenLabel(b) {
+    if (!tokensKnown(b)) return '토큰 미집계';
+    return fmtNum(totalTokens((b && b.tokens) || b)) + ' tokens';
+  }
+  function tokenSumLabel(t) {
+    return totalTokens(t) ? fmtNum(totalTokens(t)) : '토큰 미집계';
+  }
+  function fileCountOf(b) {
+    if (b && typeof b.file_count === 'number') return b.file_count;
+    return asArray(b && b.files_touched).length;
+  }
+  /** File count is omitted when zero so a block with no telemetry is not "0파일 · 0 tokens". */
+  function activityBits(b, opts) {
+    opts = opts || {};
+    var parts = [];
+    if (opts.project && b && b.project) parts.push(b.project);
+    var n = fileCountOf(b);
+    if (n > 0) parts.push(n + '파일');
+    parts.push(tokenLabel(b));
+    return parts.join(' · ');
+  }
+  function cachePct(t) {
+    if (!totalTokens(t)) return '-';
+    return Math.round(cacheRate(t)) + '%';
+  }
+  var OUTCOME_LABEL = { completed: '완료', failed: '실패', incomplete: '미완료' };
+  var TRIAGE_LABEL = { open: '미확인', acknowledged: '확인', resolved: '해결', muted: '묵음' };
   function addTokens(into, t) {
     t = t || {};
     ['input', 'output', 'cache_read', 'cache_write', 'reasoning'].forEach(function (k) { into[k] = (into[k] || 0) + (t[k] || 0); });
@@ -314,7 +349,43 @@
   function summaryText(b) { return b.llm_summary || b.rule_summary || ''; }
 
   function collectorLabel(c) { return c.name || c.hostname || c.id; }
-  function collectorOptionLabel(c) { return c.last_ip ? collectorLabel(c) + ' (' + c.last_ip + ')' : collectorLabel(c); }
+  function hostnameDup(c) {
+    var host = c && c.hostname;
+    if (!host) return false;
+    var n = 0;
+    asArray(state.collectors).forEach(function (x) { if (x && x.hostname === host) n++; });
+    return n > 1;
+  }
+  /** Disambiguate identical hostnames with alias, IP, and a short device id. */
+  function deviceDisplayName(c) {
+    if (!c) return '';
+    var base = c.name || c.hostname || c.id || '';
+    if (!hostnameDup(c)) return base;
+    var bits = [];
+    if (c.name && c.hostname && c.name !== c.hostname) bits.push(c.hostname);
+    if (c.last_ip) bits.push(c.last_ip);
+    if (c.id) bits.push(String(c.id).slice(0, 6));
+    return bits.length ? base + ' · ' + bits.join(' · ') : base;
+  }
+  function collectorOptionLabel(c) {
+    var name = deviceDisplayName(c);
+    if (c.last_ip && name.indexOf(c.last_ip) < 0) return name + ' (' + c.last_ip + ')';
+    return name;
+  }
+  function outboxThreshold() {
+    var s = state.settings;
+    if (!s || s.outbox_alert_threshold == null || s.outbox_alert_threshold === '') return 20;
+    return Number(s.outbox_alert_threshold);
+  }
+  function outboxHot(c) {
+    var limit = outboxThreshold();
+    var n = (c && c.outbox_pending) || 0;
+    if (limit <= 0 || n <= 0) return false;
+    if (n >= limit || c.status === 'error') return true;
+    var floor = Math.max(10, Math.floor(limit / 2));
+    if (floor > limit) floor = limit;
+    return c.status === 'offline' && n >= floor;
+  }
   function collectorColor(color) { return color && /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#6b7280'; }
   function osLabel(os) { return { darwin: 'macOS', linux: 'Linux', windows: 'Windows' }[os] || os || ''; }
   function infraName(b) { return b.collector_name || b.collector_id || '-'; }
@@ -551,15 +622,18 @@
     });
     TABS.forEach(function (t) { $('#view-' + t).hidden = t !== tab; });
     closeSidebar();
-    if (push && location.pathname !== '/' + tab) history.pushState({ tab: tab }, '', '/' + tab);
+    renderLegend({}, '불러오는 중');
     window.scrollTo(0, 0);
     loadTab(tab);
+    writePageURL(!!push);
+    renderFilterBanner();
   }
   function loadTab(tab) {
     if (state.auth.mode === 'password' && !state.auth.authenticated) return;
     clearInterval(state.logTimer);
     renderHeader();
     renderMiniCalendar();
+    applyPendingQuery();
     if (tab === 'calendar') ensureCollectors().then(loadCalendar);
     else if (tab === 'timeline') ensureCollectors().then(function () { loadTimeline(); });
     else if (tab === 'projects') ensureCollectors().then(function () { loadProjects(); });
@@ -740,7 +814,8 @@
     if (!cols.length) box.appendChild(h('span', { class: 'side-label' }, '연결된 기기 없음'));
     cols.forEach(function (c) {
       var s = STATUS[c.status] || STATUS.offline;
-      var text = collectorLabel(c) + (c.last_ip || c.os ? ' · ' + (c.last_ip || osLabel(c.os)) : '');
+      var shown = deviceDisplayName(c);
+      var text = shown + ((c.last_ip && shown.indexOf(c.last_ip) < 0) || (!c.last_ip && c.os) ? ' · ' + (c.last_ip || osLabel(c.os)) : '');
       box.appendChild(h('button', { class: 'machine', type: 'button', style: { '--infra': collectorColor(c.color) }, title: text + ' · ' + s.label, onclick: function () { closeSidebar(); openDrawer(c.id); } },
         h('span', { class: 'square', 'aria-hidden': 'true' }),
         h('span', { class: 'truncate' }, text),
@@ -841,8 +916,9 @@
     $('#week-view').hidden = month;
     $all('#cal-filters .month-only').forEach(function (el) { el.hidden = !month; });
     $all('#cal-filters .week-only').forEach(function (el) { el.hidden = month; });
-    function apply(r) {
+      function apply(r) {
       if (seq !== state.calSeq) return;
+      state.calLoading = false;
       state.calData = r || {};
       state.calDataKey = state.calView + ':' + range.from;
       indexBlocks(asArray(state.calData.blocks), month);
@@ -853,22 +929,33 @@
     // Never show another period's data under the new heading while loading.
     if (state.calDataKey !== state.calView + ':' + range.from) {
       state.calData = {};
-      if (!cacheGet(path, CACHE_TTL_DATA)) {
-        view.style.setProperty('opacity', '.5');
-        renderCalendar();
-      }
+      if (!cacheGet(path, CACHE_TTL_DATA)) showCalendarSkeleton(view);
     }
     return cachedGet(path, CACHE_TTL_DATA, {
       force: force === true,
       onRefresh: function (fresh) { if (state.tab === 'calendar') apply(fresh); }
     }).then(apply).catch(function (e) {
       if (seq !== state.calSeq) return;
+      state.calLoading = false;
       renderCalendar();
       if (!isAuthError(e)) toast('블록 조회 실패: ' + e.message, true);
     }).then(function () { if (seq === state.calSeq) view.style.removeProperty('opacity'); });
   }
 
+  function showCalendarSkeleton(view) {
+    state.calLoading = true;
+    if (view) view.style.removeProperty('opacity');
+    var note = h('p', { class: 'muted skeleton', role: 'status' }, '불러오는 중…');
+    if (state.calView === 'month') {
+      clear($('#month-kpis')).appendChild(h('p', { class: 'muted skeleton', role: 'status' }, '불러오는 중…'));
+      clear($('#month-calendar')).appendChild(note);
+    } else if ($('#week-scroll')) {
+      clear($('#week-scroll')).appendChild(note);
+    }
+  }
   function renderCalendar() {
+    if (state.calLoading && !(state.calData && asArray(state.calData.blocks).length) && !state.calDataKey) return;
+    state.calLoading = false;
     if (!state.calData) return;
     var blocks = calBlocks();
     var projects = uniq(asArray(state.calData.blocks).map(function (b) { return b.project; })).sort();
@@ -942,7 +1029,7 @@
         h('span', { class: 'cell-infra' }, infra.slice(0, 2).map(function (m) {
           return h('span', { style: { '--infra': collectorColor(m.color) }, title: infraText(m) }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, infraText(m)));
         }), infra.length > 2 ? h('span', null, '+' + (infra.length - 2) + '개 기기') : null),
-        h('span', { class: 'cell-foot mono' }, h('span', null, fmtDur(sec)), h('span', null, fmtNum(total))),
+        h('span', { class: 'cell-foot mono' }, h('span', null, fmtDur(sec)), h('span', null, total > 0 ? fmtNum(total) : '토큰 미집계')),
         h('span', { class: 'cell-compact mono' }, fmtH(sec))
       ] : h('span', { class: 'cell-none' }, '기록 없음'));
   }
@@ -1036,7 +1123,7 @@
         h('span', { class: 'stack-xs' },
           h('span', { class: 'meta' }, h('span', null, machine), hasAnomaly(b) ? h('span', { class: 'dot dot-sm dot-error' }) : null),
           h('span', { class: 'title' }, title)),
-        h('span', { class: 'meta' }, h('span', null, seg.lanes === 1 ? b.project || '' : ''), h('span', null, fmtNum(totalTokens(b.tokens))))));
+        h('span', { class: 'meta' }, h('span', { title: b.project || '' }, b.project || ''), h('span', null, tokenLabel(b)))));
   }
 
   function renderWeek(blocks) {
@@ -1075,7 +1162,7 @@
 
   function renderRail(blocks) {
     var groups = agentRollup(blocks);
-    $('#cal-token-total').textContent = '총 ' + fmtNum(totalTokens(tokensOf(blocks)));
+    $('#cal-token-total').textContent = '총 ' + tokenSumLabel(tokensOf(blocks));
     var tokenBox = clear($('#cal-token-summary'));
     var workBox = clear($('#cal-work-summary'));
     if (!groups.length) {
@@ -1171,6 +1258,7 @@
 
   function renderBlock(b) {
     $('#block-title').textContent = b.title || b.project || '작업 블록';
+    $('#block-title').title = b.project || b.title || '';
     $('#block-dot').className = 'dot dot-lg ' + agClass(b.agent);
     var body = clear($('#block-body'));
     var t = b.tokens || {};
@@ -1182,13 +1270,25 @@
 
     body.appendChild(h('div', { class: 'row wrap gap-sm' },
       agentBadge(b.agent),
+      b.project ? h('span', { class: 'badge-mono', title: b.project }, b.project) : null,
       infraTag(infraName(b), b.collector_color, b.collector_ip),
+      h('span', { class: 'badge-mono' }, '결과 ' + (OUTCOME_LABEL[b.outcome] || '미확인')),
       mono(fmtRange(b.start_ts, b.end_ts) + ' (' + fmtDur(clockSpanSec(b.start_ts, b.end_ts)) + ')')));
+    body.appendChild(h('div', { class: 'row wrap gap-xs' }, ['completed', 'failed', 'incomplete'].map(function (s) {
+      return h('button', { class: 'btn btn-sm', type: 'button', 'aria-pressed': String(b.outcome === s), onclick: function () { setOutcome(b, s); } }, OUTCOME_LABEL[s]);
+    })));
 
     if (hasAnomaly(b)) {
-      body.appendChild(section('이상 징후', asArray(b.anomalies).map(function (a) {
-        return h('div', { class: 'row wrap gap-sm' }, h('span', { class: 'badge-anomaly' }, a.label || a.code), a.details ? h('span', { class: 'body-sm muted' }, a.details) : null);
-      })));
+      var anomalyBox = section('이상 징후', asArray(b.anomalies).map(function (a) {
+        return h('div', { class: 'row wrap gap-sm' },
+          h('span', { class: 'badge-anomaly' }, (a.label || a.code) + (a.state && a.state !== 'open' ? ' · ' + (TRIAGE_LABEL[a.state] || a.state) : '')),
+          a.details ? h('span', { class: 'body-sm muted' }, a.details) : null,
+          ['open', 'acknowledged', 'resolved', 'muted'].map(function (st) {
+            return h('button', { class: 'btn btn-xs', type: 'button', onclick: function () { setTriage([b.block_id], a.code, st, function () { openBlock(b.block_id); }); } }, TRIAGE_LABEL[st]);
+          }),
+          h('button', { class: 'btn btn-xs', type: 'button', onclick: function (ev) { explainAnomaly(b, a, ev.currentTarget); } }, '원인 설명'));
+      }));
+      body.appendChild(anomalyBox);
     }
 
     body.appendChild(section('한 줄 요약', h('p', null, b.rule_summary || (b._summaryOnly ? '불러오는 중…' : '-'))));
@@ -1209,14 +1309,16 @@
       ? h('div', { class: 'row wrap gap-sm' }, toolKeys.map(function (k) { return h('span', { class: 'tool-chip' }, k + ' (' + tools[k] + ')'); }))
       : h('p', { class: 'body-sm muted' }, '기록 없음')));
 
-    body.appendChild(section('수정한 파일 (' + files.length + ')', files.length
+    var fileN = fileCountOf(b);
+    body.appendChild(section('수정한 파일 (' + fileN + ')', files.length
       ? h('ul', { class: 'file-list' }, files.map(function (f) { return h('li', null, f); }))
-      : h('p', { class: 'body-sm muted' }, '기록 없음')));
+      : h('p', { class: 'body-sm muted' }, fileN ? '파일 ' + fileN + '개' : '기록 없음')));
 
-    body.appendChild(section('토큰 세부 내역 · 합계 ' + fmtCount(totalTokens(t)), h('div', { class: 'token-grid' },
-      ['input', 'output', 'cache_read', 'cache_write', 'reasoning'].map(function (k) {
+    body.appendChild(section(tokensKnown(b) ? '토큰 세부 내역 · 합계 ' + fmtCount(totalTokens(t)) : '토큰 세부 내역 · 토큰 미집계', tokensKnown(b)
+      ? h('div', { class: 'token-grid' }, ['input', 'output', 'cache_read', 'cache_write', 'reasoning'].map(function (k) {
         return h('div', { class: 'token-cell' }, h('div', { class: 'mono muted' }, k), h('div', null, fmtCount(t[k])));
-      }))));
+      }))
+      : h('p', { class: 'body-sm muted' }, '이 블록에는 토큰 텔레메트리가 없습니다.')));
 
     var meta = [
       b.project && '프로젝트 ' + b.project,
@@ -1229,8 +1331,16 @@
     body.appendChild(h('div', { class: 'stack-xs mono muted' }, meta.map(function (m) { return h('span', null, m); })));
   }
 
+  function setBtnText(btn, text) {
+    var kids = btn.childNodes;
+    for (var i = kids.length - 1; i >= 0; i--) {
+      if (kids[i].nodeType === 3) { kids[i].nodeValue = text; return; }
+    }
+    btn.appendChild(document.createTextNode(text));
+  }
   function resummarize(b, btn) {
     btn.disabled = true;
+    setBtnText(btn, ' 요약 중…');
     var gap = state.tab === 'calendar' ? $('#cal-gap').value : '';
     api('POST', '/blocks/' + encodeURIComponent(b.block_id) + '/resummarize' + qs({ idle_gap: gap })).then(function (res) {
       invalidateCache('/blocks');
@@ -1247,7 +1357,40 @@
       else if (state.tab === 'projects') loadProjects();
     }).catch(function (e) {
       btn.disabled = false;
+      setBtnText(btn, ' 재요약');
       toast('재요약 실패: ' + e.message, true);
+    });
+  }
+  function setOutcome(b, outcome) {
+    api('PUT', '/blocks/' + encodeURIComponent(b.block_id) + '/outcome', { outcome: outcome }).then(function (nb) {
+      state.blockIndex[nb.block_id || b.block_id] = nb;
+      invalidateCache('/blocks');
+      invalidateCache('/journal');
+      if (state.openBlockId === b.block_id) renderBlock(nb);
+      toast('결과를 ' + (OUTCOME_LABEL[outcome] || outcome) + '(으)로 저장했습니다');
+    }).catch(function (e) { toast('결과 저장 실패: ' + e.message, true); });
+  }
+  function setTriage(ids, code, triageState, done) {
+    api('PUT', '/anomalies/triage', { block_ids: ids, code: code, state: triageState }).then(function () {
+      invalidateCache();
+      toast('이상 징후를 ' + (TRIAGE_LABEL[triageState] || triageState) + '으로 표시했습니다');
+      if (done) done();
+      if (state.tab === 'analytics') loadAnomalyGroups();
+    }).catch(function (e) { toast('상태 변경 실패: ' + e.message, true); });
+  }
+  function explainAnomaly(b, a, btn) {
+    if (btn) { btn.disabled = true; btn.textContent = '설명 중…'; }
+    api('POST', '/llm/ask', {
+      question: (a.label || a.code) + ' 이상 징후가 왜 발생했는지, 제공된 근거만으로 짧게 설명하세요.',
+      block_id: b.block_id, anomaly_code: a.code, date: dayOf(b.start_ts)
+    }).then(function (r) {
+      if (btn) { btn.disabled = false; btn.textContent = '원인 설명'; }
+      toast('원인 설명을 받았습니다');
+      var box = btn && btn.parentNode;
+      if (box) box.appendChild(h('p', { class: 'body-sm' }, (r && r.answer) || '설명이 비어 있습니다.'));
+    }).catch(function (e) {
+      if (btn) { btn.disabled = false; btn.textContent = '원인 설명'; }
+      toast('원인 설명 실패: ' + e.message, true);
     });
   }
 
@@ -1335,19 +1478,23 @@
       h('header', null,
         h('div', { class: 'row wrap gap-sm min0' },
           agentBadge(b.agent),
+          b.project ? h('span', { class: 'badge-mono', title: b.project }, b.project) : null,
+          b.outcome ? h('span', { class: 'badge-mono' }, OUTCOME_LABEL[b.outcome] || b.outcome) : null,
           infraTag(infraName(b), b.collector_color, b.collector_ip),
-          h('h3', null, b.title || b.project || '작업 블록'),
+          h('h3', { title: b.title || b.project || '' }, b.title || b.project || '작업 블록'),
           asArray(b.anomalies).map(function (a) { return h('span', { class: 'badge-anomaly' }, a.label || a.code); })),
         mono(fmtRange(b.start_ts, b.end_ts) + ' · ' + fmtDur(clockSpanSec(b.start_ts, b.end_ts)))),
       h('p', null, summaryText(b) || '요약 없음'),
       h('footer', null,
         mono(shown.length ? shown.join(' · ') : (b.project || '수정한 파일 없음')),
-        h('span', { class: 'badge-mono' }, fmtNum(totalTokens(t)) + ' tokens' + (t.cache_read ? ' · 캐시 ' + Math.round(cacheRate(t)) + '%' : ''))));
+        h('span', { class: 'badge-mono' }, tokenLabel(b) + (tokensKnown(b) && t.cache_read ? ' · 캐시 ' + Math.round(cacheRate(t)) + '%' : ''))));
   }
 
   function renderJournal(r) {
     state.journal = r || {};
     var blocks = asArray(state.journal.blocks).slice().sort(function (a, b) { return a.start_ts - b.start_ts; });
+    var outcomeFilter = $('#j-outcome') && $('#j-outcome').value;
+    if (outcomeFilter) blocks = blocks.filter(function (b) { return b.outcome === outcomeFilter; });
     indexBlocks(blocks, false);
     legendFromBlocks(blocks, '선택한 날짜');
     var groups = agentRollup(blocks);
@@ -1759,7 +1906,7 @@
     box.appendChild(kpiCard('총 활성 시간', 'schedule', '', [kpiValue(fmtDur(data.total_active_sec))]));
     box.appendChild(kpiCard('작업 블록', 'view_timeline', '', [kpiValue(fmtCount(data.total_blocks) + '개'), mono('유휴 간격 ' + (data.idle_gap_minutes || 15) + '분')]));
     box.appendChild(kpiCard('활성 인프라', 'dns', '', [kpiValue(active + ' / ' + infraLanes.length + ' 노드'), mono('최대 병렬 ' + peak + 'x', 'accent-hermes')]));
-    box.appendChild(kpiCard('총 토큰', 'token', '', [kpiValue(fmtNum(totalTokens(t))), mono(tokenPartsLabel(t), 'muted', tokenExactTitle(t))]));
+    box.appendChild(kpiCard('총 토큰', 'token', '', [kpiValue(tokenSumLabel(t)), mono(totalTokens(t) ? tokenPartsLabel(t) : '텔레메트리 없음', 'muted', totalTokens(t) ? tokenExactTitle(t) : '')]));
   }
 
   /** Time ruler labels plus the shared gridline layer for the current window. */
@@ -1824,7 +1971,7 @@
     var tip = [
       infraTitle(b), agentLabel(b.agent), projectName(b.project), title || '(제목 없음)',
       fmtRange(b.start_ts, b.end_ts) + ' (' + fmtDur(clockSpanSec(b.start_ts, b.end_ts)) + ')',
-      fmtNum(totalTokens(b.tokens)) + ' tokens',
+      tokenLabel(b),
       hasAnomaly(b) ? '이상 징후: ' + anomalyText(b) : ''
     ].filter(Boolean).join('\n');
     var byProject = !project && state.tlColor === 'project';
@@ -1867,7 +2014,7 @@
           lane.collector_ip ? h('span', { class: 'badge-mono' }, lane.collector_ip) : null,
           platform ? h('span', { class: 'mono muted' }, platform) : null),
         h('div', { class: 'row wrap gap-xs' },
-          h('span', { class: 'mono muted' }, [fmtDur(lane.total_active_sec), (lane.block_count || 0) + '블록', '최대 ' + (lane.parallel_peak || 0) + 'x', fmtNum(totalTokens(lane.total_tokens))].join(' · ')),
+          h('span', { class: 'mono muted' }, [fmtDur(lane.total_active_sec), (lane.block_count || 0) + '블록', '최대 ' + (lane.parallel_peak || 0) + 'x', tokenSumLabel(lane.total_tokens)].join(' · ')),
           agentDots(lane.agents))),
       ganttTrack(lane.blocks, geo, false));
   }
@@ -1881,9 +2028,9 @@
     }
     return h('div', { class: 'gantt-row' },
       h('div', { class: 'gantt-head' },
-        h('button', { class: 'gantt-project title-md truncate', type: 'button', title: name + ' · 프로젝트 · 폴더에서 보기', onclick: function () { jumpToProject(lane); } }, name),
+        h('button', { class: 'gantt-project title-md', type: 'button', title: name + ' · 프로젝트 · 폴더에서 보기', onclick: function () { jumpToProject(lane); } }, name),
         h('div', { class: 'row wrap gap-xs min0' }, asArray(lane.collectors).map(infraPill)),
-        h('span', { class: 'mono muted' }, [fmtDur(lane.total_active_sec), (lane.block_count || 0) + '블록', fmtNum(totalTokens(lane.total_tokens))].join(' · '))),
+        h('span', { class: 'mono muted' }, [fmtDur(lane.total_active_sec), (lane.block_count || 0) + '블록', tokenSumLabel(lane.total_tokens)].join(' · '))),
       ganttTrack(lane.blocks, geo, true, connector));
   }
 
@@ -2027,7 +2174,7 @@
     projects.forEach(function (p) { asArray(p.collectors).forEach(function (c) { infraIds.push(c.collector_id); }); });
     var kpis = clear($('#proj-kpis'));
     kpis.appendChild(kpiCard('활성 프로젝트 수', 'account_tree', '', [kpiValue(fmtCount(uniq(projects.map(function (p) { return projectName(p.project); })).length) + '개'), mono(fmtCount(data.total_blocks) + '블록')]));
-    kpis.appendChild(kpiCard('총 활성 시간', 'schedule', '', [kpiValue(fmtDur(data.total_active_sec)), mono(fmtNum(totalTokens(data.total_tokens)) + ' tokens')]));
+    kpis.appendChild(kpiCard('총 활성 시간', 'schedule', '', [kpiValue(fmtDur(data.total_active_sec)), mono(totalTokens(data.total_tokens) ? fmtNum(totalTokens(data.total_tokens)) + ' tokens' : '토큰 미집계')]));
     kpis.appendChild(kpiCard('참여 인프라 수', 'dns', '', [kpiValue(uniq(infraIds).length + ' 노드')]));
     kpis.appendChild(kpiCard('탐지된 폴더 수', 'folder', '', [kpiValue(fmtCount(countFolders(data.folder_tree)) + '개')]));
 
@@ -2048,6 +2195,7 @@
   function selectProject(key) {
     state.projSel = state.projSel === key ? '' : key;
     state.folderSel = '';
+    state.chainPage = 0;
     renderProjectDetail();
   }
   function selectFolder(path) {
@@ -2076,8 +2224,8 @@
     return h('article', { class: 'proj-card' + (selected ? ' selected' : ''), onclick: function () { selectProject(p.key); } },
       h('header', { class: 'row between wrap gap-sm' },
         h('button', { class: 'row gap-sm min0 proj-title', type: 'button', 'aria-pressed': String(selected), 'data-focus': 'project:' + p.key, onclick: function (e) { e.stopPropagation(); selectProject(p.key); } },
-          icon('folder'), h('span', { class: 'title-md truncate' }, name)),
-        mono([fmtDur(p.total_active_sec), (p.block_count || 0) + '블록', fmtNum(totalTokens(p.total_tokens))].join(' · '))),
+          icon('folder'), h('span', { class: 'title-md', title: name }, name)),
+        mono([fmtDur(p.total_active_sec), (p.block_count || 0) + '블록', totalTokens(p.total_tokens) ? fmtNum(totalTokens(p.total_tokens)) : '토큰 미집계'].join(' · '))),
       h('div', { class: 'row wrap gap-xs' }, asArray(p.collectors).map(infraPill)),
       h('div', { class: 'mix-bar thin', role: 'img', 'aria-label': fams.map(function (f) { return famLabel(f) + ' ' + Math.round(share(f)) + '%'; }).join(', ') },
         fams.map(function (f) { return h('span', { class: 'ag-' + f, style: { width: share(f) + '%' } }); })),
@@ -2145,18 +2293,30 @@
     clearBtn.hidden = !state.folderSel;
     clearBtn.textContent = shortPath(state.folderSel) + ' · 필터 해제';
     clearBtn.title = state.folderSel;
-    if (!blocks.length) { box.appendChild(h('p', { class: 'body-sm muted' }, '해당하는 작업 블록이 없습니다.')); return; }
-    if (blocks.length > 200) {
-      box.appendChild(h('p', { class: 'body-sm muted' }, '전체 ' + fmtCount(blocks.length) + '개 중 최근 200개를 표시합니다.'));
-      blocks = blocks.slice(-200);
+    if (p) {
+      box.appendChild(h('div', { class: 'stack-xs' },
+        h('p', { class: 'title-md', title: projectName(p.project) }, projectName(p.project)),
+        h('p', { class: 'body-sm muted' }, [fmtDur(p.total_active_sec), (p.block_count || 0) + '블록', totalTokens(p.total_tokens) ? fmtNum(totalTokens(p.total_tokens)) + ' tokens' : '토큰 미집계', asArray(p.agents).map(agentLabel).join(', ')].filter(Boolean).join(' · '))));
     }
-    blocks.forEach(function (b) {
+    if (!blocks.length) { box.appendChild(h('p', { class: 'body-sm muted' }, '해당하는 작업 블록이 없습니다.')); return; }
+    var pageSize = 50;
+    var pages = Math.max(1, Math.ceil(blocks.length / pageSize));
+    var page = Math.min(state.chainPage || 0, pages - 1);
+    state.chainPage = page;
+    var shown = blocks.slice(page * pageSize, page * pageSize + pageSize);
+    box.appendChild(h('div', { class: 'row between wrap gap-sm' },
+      h('p', { class: 'body-sm muted' }, '전체 ' + fmtCount(blocks.length) + '개 중 ' + (page * pageSize + 1) + '–' + Math.min(blocks.length, (page + 1) * pageSize) + '개'),
+      h('span', { class: 'row gap-xs' },
+        h('button', { class: 'btn btn-sm', type: 'button', disabled: page === 0, onclick: function () { state.chainPage = page - 1; renderProjectBlocks(); } }, '이전'),
+        h('span', { class: 'mono muted' }, (page + 1) + ' / ' + pages),
+        h('button', { class: 'btn btn-sm', type: 'button', disabled: page >= pages - 1, onclick: function () { state.chainPage = page + 1; renderProjectBlocks(); } }, '다음'))));
+    shown.forEach(function (b) {
       box.appendChild(h('button', { class: 'rail-card', type: 'button', 'data-focus': 'block:' + b.block_id, onclick: function () { openBlock(b.block_id); } },
         h('span', { class: 'row between wrap gap-sm' },
-          h('span', { class: 'row wrap gap-xs min0' }, agentBadge(b.agent), infraPill(b)),
+          h('span', { class: 'row wrap gap-xs min0' }, agentBadge(b.agent), b.project ? h('span', { class: 'badge-mono', title: b.project }, b.project) : null, infraPill(b)),
           mono(fmtRange(b.start_ts, b.end_ts))),
-        h('span', { class: 'label-md' }, b.title || projectName(b.project)),
-        mono([!p && projectName(b.project), asArray(b.files_touched).length + '파일', fmtNum(totalTokens(b.tokens)) + ' tokens'].filter(Boolean).join(' · '))));
+        h('span', { class: 'label-md', title: b.title || '' }, b.title || projectName(b.project)),
+        mono(activityBits(b, { project: false }))));
     });
   }
 
@@ -2192,9 +2352,12 @@
     m = state.metrics = m || {};
     renderMetricKpis(m);
     renderTrend(m);
+    renderAgentDaily(m);
     renderEfficiency(m);
     renderInfraMatrix(m);
     renderProjects(m);
+    renderProjectCompare(m);
+    loadAnomalyGroups();
     if (state.tab === 'analytics') {
       var by = {};
       asArray(m.agent_efficiency).forEach(function (a) { var f = famOf(a.agent); by[f] = (by[f] || 0) + (a.active_sec || 0); });
@@ -2235,9 +2398,12 @@
     if (!days.length) trend.appendChild(empty('데이터 없음'));
     days.forEach(function (x, i) {
       var cache = trendCache(x);
-      var label = x.date + ' · 일반 ' + fmtNum(x.non_cache_tokens) + ' · 캐시 ' + fmtNum(cache) + ' · 합계 ' + fmtNum(x.total_tokens);
+      var unmetered = !(x.total_tokens > 0) && x.blocks > 0;
+      var label = unmetered
+        ? x.date + ' · 토큰 미집계 · ' + x.blocks + '블록'
+        : x.date + ' · 일반 ' + fmtNum(x.non_cache_tokens) + ' · 캐시 ' + fmtNum(cache) + ' · 합계 ' + fmtNum(x.total_tokens);
       var showTick = (days.length - 1 - i) % every === 0;
-      trend.appendChild(h('div', { class: 'trend-item', title: label, role: 'img', 'aria-label': label },
+      trend.appendChild(h('button', { class: 'trend-item', type: 'button', title: label + ' · 일지로 이동', 'aria-label': label, onclick: function () { openJournal({ date: x.date }); } },
         h('div', { class: 'trend-bars' },
           h('div', { class: 'bar-normal', style: { height: ((x.non_cache_tokens || 0) / max * 100) + '%' } }),
           h('div', { class: 'bar-cache', style: { height: (cache / max * 100) + '%' } })),
@@ -2249,20 +2415,21 @@
     var by = {};
     asArray(m.agent_efficiency).forEach(function (a) {
       var f = famOf(a.agent);
-      var g = by[f] || (by[f] = { fam: f, sec: 0, share: 0, tokens: {} });
+      var g = by[f] || (by[f] = { fam: f, sec: 0, share: 0, tokens: {}, agents: [] });
+      if (g.agents.indexOf(a.agent) < 0) g.agents.push(a.agent);
       g.sec += a.active_sec || 0;
       g.share += a.share_pct || 0;
       addTokens(g.tokens, a.tokens);
     });
-    $('#metric-agents-total').textContent = fmtNum(totalTokens(m.total_tokens)) + ' total';
+    $('#metric-agents-total').textContent = totalTokens(m.total_tokens) ? fmtNum(totalTokens(m.total_tokens)) + ' total' : '토큰 미집계';
     var box = clear($('#metric-agents'));
     var rows = Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return b.share - a.share; });
     if (!rows.length) box.appendChild(h('p', { class: 'body-sm muted' }, '데이터 없음'));
     rows.forEach(function (g) {
-      box.appendChild(h('div', { class: 'stack-xs ag-' + g.fam },
+      box.appendChild(h('button', { class: 'stack-xs ag-' + g.fam, type: 'button', title: famLabel(g.fam) + ' 일지로 이동', onclick: function () { openJournal({ agent: g.agents && g.agents.length === 1 ? g.agents[0] : (g.fam === 'other' ? '' : g.fam), date: metricRange().to }); } },
         h('div', { class: 'row between wrap gap-sm' },
           h('span', { class: 'row gap-xs label-md' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), famLabel(g.fam)),
-          mono(fmtNum(totalTokens(g.tokens)) + ' · 캐시 ' + Math.round(cacheRate(g.tokens)) + '% · ' + fmtH(g.sec))),
+          mono(tokenLabel({ tokens: g.tokens, tokens_known: totalTokens(g.tokens) > 0 }) + ' · 캐시 ' + cachePct(g.tokens) + ' · ' + fmtH(g.sec))),
         h('div', { class: 'meter', title: '토큰 비중 ' + pct(g.share) }, h('span', { style: { width: Math.max(0, Math.min(100, g.share)) + '%' } }))));
     });
   }
@@ -2311,18 +2478,119 @@
     else box.appendChild(h('table', { class: 'table' },
       h('thead', null, h('tr', null, ['프로젝트', '활성 시간', '총 토큰', '도구 호출', '오류율'].map(function (x, i) { return h('th', { class: i ? 'num' : null }, x); }))),
       h('tbody', null, rows.map(function (x) {
-        var rate = x.tool_calls ? x.errors / x.tool_calls * 100 : 0;
-        return h('tr', null,
-          h('td', { title: asArray(x.agents).join(', ') }, x.project),
+        var rate = x.tool_calls ? x.errors / x.tool_calls * 100 : -1;
+        var name = x.project || '(미지정)';
+        return h('tr', { title: name + ' · 프로젝트로 이동', onclick: function () { state.projFilter = x.project && x.project !== '(미지정)' ? x.project : ''; setTab('projects', true); }, style: { cursor: 'pointer' } },
+          h('td', { title: name }, name),
           h('td', { class: 'num' }, fmtH(x.active_sec)),
-          h('td', { class: 'num' }, fmtNum(totalTokens(x.tokens))),
-          h('td', { class: 'num' }, fmtCount(x.tool_calls)),
+          h('td', { class: 'num' }, totalTokens(x.tokens) ? fmtNum(totalTokens(x.tokens)) : '토큰 미집계'),
+          h('td', { class: 'num' }, x.tool_calls ? fmtCount(x.tool_calls) : '-'),
           h('td', { class: 'num ' + (rate >= 3 ? 'accent-error' : 'accent-codex') }, pct(rate)));
       }))));
     var chips = clear($('#metric-chips'));
     [['블록', m.total_blocks], ['도구 호출', m.total_tool_calls], ['오류', m.total_errors], ['프로젝트', all.length]].forEach(function (x) {
       chips.appendChild(h('span', { class: 'badge-mono' }, x[0] + ' ' + fmtCount(x[1])));
     });
+  }
+
+  function renderAgentDaily(m) {
+    var box = $('#metric-agent-daily');
+    if (!box) return;
+    clear(box);
+    var days = asArray(m.daily_trend);
+    var agents = {};
+    days.forEach(function (d) { Object.keys(d.by_agent || {}).forEach(function (a) { if (d.by_agent[a]) agents[a] = true; }); });
+    var ids = Object.keys(agents);
+    if (!days.length || !ids.length) { box.appendChild(h('p', { class: 'body-sm muted' }, '데이터 없음')); return; }
+    var max = 1;
+    days.forEach(function (d) {
+      var s = 0;
+      ids.forEach(function (a) { s += (d.by_agent && d.by_agent[a]) || 0; });
+      if (s > max) max = s;
+    });
+    days.forEach(function (d) {
+      var sumTokens = 0;
+      var bars = ids.map(function (a) {
+        var v = (d.by_agent && d.by_agent[a]) || 0;
+        sumTokens += v;
+        return h('div', { class: 'bar-normal ag-' + famOf(a), title: agentLabel(a) + ' ' + (v ? fmtNum(v) : '토큰 미집계'), style: { height: Math.max(v ? 2 : 0, v / max * 100) + '%' } });
+      });
+      var label = d.date + (sumTokens ? ' · ' + fmtNum(sumTokens) : ' · 토큰 미집계');
+      box.appendChild(h('button', { class: 'trend-item', type: 'button', title: label + ' · 일지', onclick: function () { openJournal({ date: d.date }); } },
+        h('div', { class: 'trend-bars' }, bars),
+        h('small', null, d.date.slice(8))));
+    });
+  }
+  function renderProjectCompare(m) {
+    var box = $('#metric-project-compare');
+    if (!box) return;
+    clear(box);
+    var rows = asArray(m.project_metrics).slice(0, 8);
+    if (!rows.length) { box.appendChild(h('p', { class: 'body-sm muted' }, '데이터 없음')); return; }
+    var max = 1;
+    rows.forEach(function (r) { max = Math.max(max, totalTokens(r.tokens) || r.active_sec || r.blocks || 0); });
+    rows.forEach(function (r) {
+      var name = r.project || '(미지정)';
+      var v = totalTokens(r.tokens);
+      var width = ((v || r.active_sec || r.blocks || 0) / max * 100);
+      box.appendChild(h('button', { class: 'compare-row', type: 'button', title: name, onclick: function () {
+        state.projFilter = r.project && r.project !== '(미지정)' ? r.project : '';
+        setTab('projects', true);
+      } },
+        h('span', { class: 'compare-name', title: name }, name),
+        h('span', { class: 'meter' }, h('span', { style: { width: width + '%' } })),
+        h('span', { class: 'mono' }, v ? fmtNum(v) : '토큰 미집계')));
+    });
+  }
+  function loadAnomalyGroups() {
+    var box = $('#metric-anomalies');
+    if (!box || state.tab !== 'analytics' || logsVisible()) return;
+    var r = metricRange();
+    var params = { from: r.from, to: r.to, agent: $('#metric-agent').value, collector: $('#metric-collector').value };
+    if (state.triageFilter) params.state = state.triageFilter;
+    box.textContent = '불러오는 중…';
+    api('GET', '/anomalies' + qs(params)).then(function (res) { renderAnomalyGroups(asArray(res && res.groups)); }).catch(function (e) {
+      if (!isAuthError(e)) box.textContent = '이상 징후를 불러오지 못했습니다';
+    });
+  }
+  function renderAnomalyGroups(groups) {
+    var box = clear($('#metric-anomalies'));
+    var filters = h('div', { class: 'row wrap gap-xs' });
+    [''].concat(Object.keys(TRIAGE_LABEL)).forEach(function (st) {
+      filters.appendChild(h('button', { class: 'chip', type: 'button', 'aria-pressed': String((state.triageFilter || '') === st), onclick: function () {
+        state.triageFilter = st;
+        loadAnomalyGroups();
+      } }, st ? TRIAGE_LABEL[st] : '전체'));
+    });
+    box.appendChild(filters);
+    if (!groups.length) { box.appendChild(h('p', { class: 'body-sm muted' }, '표시할 이상 징후가 없습니다.')); return; }
+    groups.forEach(function (g) {
+      var open = state.anomalyOpen && state.anomalyOpen[g.key];
+      box.appendChild(h('article', { class: 'stack-xs' },
+        h('div', { class: 'row between wrap gap-sm' },
+          h('button', { class: 'btn btn-sm', type: 'button', onclick: function () {
+            state.anomalyOpen = state.anomalyOpen || {};
+            state.anomalyOpen[g.key] = !open;
+            renderAnomalyGroups(groups);
+          } }, (open ? '접기' : '펼치기') + ' · ' + (g.label || g.code) + ' · ' + g.count + '회'),
+          h('span', { class: 'badge-mono' }, (TRIAGE_LABEL[g.state] || g.state || '미확인') + ' · ' + agentLabel(g.agent) + (g.project ? ' · ' + g.project : ''))),
+        h('p', { class: 'body-sm muted' }, (g.details || '') + ' · ' + fmtRange(g.start_ts, g.end_ts)),
+        h('div', { class: 'row wrap gap-xs' }, ['open', 'acknowledged', 'resolved', 'muted'].map(function (st) {
+          return h('button', { class: 'btn btn-xs', type: 'button', onclick: function () { setTriage(g.block_ids || [], g.code, st); } }, TRIAGE_LABEL[st]);
+        }).concat([h('button', { class: 'btn btn-xs', type: 'button', onclick: function () { openJournal({ date: dayOf(g.start_ts), agent: g.agent }); } }, '일지로')])),
+        open ? h('ul', { class: 'file-list' }, asArray(g.block_ids).map(function (id) {
+          return h('li', null, h('button', { class: 'btn btn-xs', type: 'button', onclick: function () { openBlock(id); } }, id));
+        })) : null));
+    });
+  }
+  function openJournal(opts) {
+    opts = opts || {};
+    if (opts.date) selectDate(opts.date);
+    if ($('#j-agent')) $('#j-agent').value = opts.agent || '';
+    if ($('#j-collector')) $('#j-collector').value = opts.collector || '';
+    if ($('#j-q') && opts.q != null) $('#j-q').value = opts.q;
+    if ($('#j-outcome')) $('#j-outcome').value = opts.outcome || '';
+    setTab('journal', true);
   }
 
   // ---------------------------------------------------------------- server LOG
@@ -2385,6 +2653,7 @@
       if (seq !== state.deviceSeq) return;
       d = d || {};
       renderFleetStrip(d);
+      renderFleetAlerts(d.alerts);
       setCollectors(asArray(d.collectors));
       renderDevices(background === true);
     }).catch(function (e) {
@@ -2397,7 +2666,7 @@
       var n = d[x[0] + '_count'] || 0;
       box.appendChild(kpiCard(STATUS[x[0]].label, x[1], '', [kpiValue(String(n), x[0] === 'error' && n ? 'is-error' : '')]));
     });
-    box.appendChild(kpiCard('오늘 총 토큰', 'token', '', [kpiValue(fmtNum(totalTokens(d.today_tokens))), mono('비캐시 ' + fmtNum(nonCache(d.today_tokens)))]));
+    box.appendChild(kpiCard('오늘 총 토큰', 'token', '', [kpiValue(tokenSumLabel(d.today_tokens)), mono(totalTokens(d.today_tokens) ? '비캐시 ' + fmtNum(nonCache(d.today_tokens)) : '텔레메트리 없음')]));
   }
 
   function refreshAfterCollectorChange() {
@@ -2462,13 +2731,13 @@
       if (!confirm(collectorLabel(c) + '을(를) 폐기할까요? 이 기기는 더 이상 수집 데이터를 보낼 수 없습니다.')) return;
       collectorAction('POST', '/collectors/' + encodeURIComponent(c.id) + '/revoke', '폐기했습니다', '폐기 실패');
     }
-    var outboxLimit = (state.settings && state.settings.outbox_alert_threshold) || 100;
+    var outboxLimit = outboxThreshold();
     var agents = asArray(c.active_agents);
     return h('article', { class: 'device-card', style: { '--infra': collectorColor(c.color) } },
       h('div', { class: 'row between wrap gap-sm' },
         h('div', { class: 'row gap-sm min0' },
           h('span', { class: 'dot', 'aria-hidden': 'true' }),
-          h('strong', { class: 'title-md truncate' }, collectorLabel(c)),
+          h('strong', { class: 'title-md', title: deviceDisplayName(c) }, deviceDisplayName(c)),
           c.last_ip ? h('span', { class: 'badge-mono' }, c.last_ip) : null),
         c.revoked ? h('span', { class: 'status-badge', style: { '--badge': STATUS.error.color } }, '폐기됨') : statusBadge(c.status, c)),
       h('div', { class: 'mono muted' }, [c.hostname, c.os && osLabel(c.os) + '/' + c.arch, c.collector_version && 'v' + String(c.collector_version).replace(/^v/, '')].filter(Boolean).join(' · ')),
@@ -2476,7 +2745,7 @@
         h('dt', null, '하트비트'), h('dd', null, fmtAgo(c.last_heartbeat_at)),
         h('dt', null, '마지막 수집'), h('dd', null, fmtAgo(c.last_ingest_at)),
         h('dt', null, '오늘 토큰'), h('dd', null, fmtNum(totalTokens(c.today_tokens)) + ' (비캐시 ' + fmtNum(nonCache(c.today_tokens)) + ')'),
-        h('dt', null, 'outbox'), h('dd', { class: c.outbox_pending >= outboxLimit ? 'accent-error' : null }, (c.outbox_pending || 0) + '건')),
+        h('dt', null, 'outbox'), h('dd', { class: outboxHot(c) ? 'accent-error' : null }, (c.outbox_pending || 0) + '건' + (outboxHot(c) ? ' · 경고' : ''))),
       c.last_error ? h('p', { class: 'error-text' }, c.last_error) : null,
       agents.length ? h('div', { class: 'row wrap gap-xs' }, agents.map(agentBadge)) : null,
       editBox,
@@ -2630,7 +2899,8 @@
       f.idle_gap_minutes.value = s.idle_gap_minutes || 15;
       f.delayed_threshold_sec.value = s.delayed_threshold_sec || 120;
       f.offline_threshold_sec.value = s.offline_threshold_sec || 600;
-      f.outbox_alert_threshold.value = s.outbox_alert_threshold || 100;
+      f.outbox_alert_threshold.value = s.outbox_alert_threshold == null ? 20 : s.outbox_alert_threshold;
+      if (f.error_rate_alert_pct) f.error_rate_alert_pct.value = s.error_rate_alert_pct == null ? 10 : s.error_rate_alert_pct;
       f.llm_enabled.checked = !!llm.enabled;
       f.llm_base_url.value = llm.base_url || '';
       f.llm_api_key.value = '';
@@ -2639,7 +2909,36 @@
       f.llm_schedule.value = llm.schedule || 'hourly';
       f.llm_include_snippets.checked = llm.include_snippets !== false;
       f.llm_custom_prompt.value = llm.custom_prompt || '';
+      renderLLMMeta(s);
     }).catch(function (e) { $('#settings-status').textContent = '설정을 불러오지 못했습니다: ' + e.message; });
+  }
+  function renderLLMMeta(s) {
+    var box = $('#llm-meta');
+    if (!box) return;
+    var llm = (s && s.llm) || {};
+    var usage = (s && s.llm_usage) || {};
+    clear(box);
+    box.appendChild(h('p', { class: 'body-sm' }, '모델 ' + (llm.model || '미설정') + (llm.base_url ? ' · ' + llm.base_url : '')));
+    box.appendChild(h('p', { class: 'body-sm muted' }, 'LLM 사용량 ' + (usage.calls || 0) + '회 · 입력 ' + fmtCount(usage.prompt_tokens || 0) + ' · 출력 ' + fmtCount(usage.completion_tokens || 0) + (asArray(usage.models).length ? ' · ' + usage.models.join(', ') : '')));
+    var preview = $('#llm-default-prompt');
+    if (preview) {
+      preview.value = s.default_prompt || '';
+      preview.parentNode.hidden = !!(llm.custom_prompt && String(llm.custom_prompt).trim());
+    }
+  }
+  function testLLM() {
+    var out = $('#llm-test-result');
+    var btn = $('#llm-test');
+    if (btn) btn.disabled = true;
+    if (out) out.textContent = '연결 확인 중…';
+    api('POST', '/llm/test', {}).then(function (r) {
+      if (btn) btn.disabled = false;
+      if (out) out.textContent = (r && r.ok ? '성공' : '실패') + (r && r.message ? ': ' + r.message : '') + (r && r.model ? ' · ' + r.model : '') + (r && r.latency_ms != null ? ' · ' + r.latency_ms + 'ms' : '');
+      loadSettingsForm();
+    }).catch(function (e) {
+      if (btn) btn.disabled = false;
+      if (out) out.textContent = '실패: ' + e.message;
+    });
   }
 
   function saveSettings(e) {
@@ -2651,6 +2950,7 @@
       delayed_threshold_sec: parseInt(f.delayed_threshold_sec.value, 10),
       offline_threshold_sec: parseInt(f.offline_threshold_sec.value, 10),
       outbox_alert_threshold: parseInt(f.outbox_alert_threshold.value, 10),
+      error_rate_alert_pct: f.error_rate_alert_pct ? parseFloat(f.error_rate_alert_pct.value) : 10,
       llm: {
         enabled: f.llm_enabled.checked,
         base_url: f.llm_base_url.value.trim(),
@@ -2914,13 +3214,227 @@
     $('#pair-form').addEventListener('submit', issuePairCode);
     $('#settings-form').addEventListener('submit', saveSettings);
     $('#password-form').addEventListener('submit', changePassword);
+    function on(sel, ev, fn) { var el = $(sel); if (el) el.addEventListener(ev, fn); }
+    on('#global-q', 'input', function () { debounced(runGlobalSearch, 300); });
+    on('#copy-link', 'click', copyShareLink);
+    on('#llm-test', 'click', function (e) { e.preventDefault(); testLLM(); });
+    on('#journal-batch', 'click', batchSummaries);
+    on('#j-outcome', 'change', function () { loadJournal(true); renderFilterBanner(); });
+    on('#ask-form', 'submit', function (e) {
+      e.preventDefault();
+      var q = $('#ask-q') ? $('#ask-q').value.trim() : '';
+      var out = $('#ask-answer');
+      var btn = $('#ask-submit');
+      if (!q) return;
+      if (btn) { btn.disabled = true; btn.textContent = '분석 중…'; }
+      if (out) out.textContent = '분석 중…';
+      var range = metricRange();
+      api('POST', '/llm/ask', { question: q, from: range.from, to: range.to, agent: $('#metric-agent').value }).then(function (res) {
+        if (btn) { btn.disabled = false; btn.textContent = '분석'; }
+        if (out) out.textContent = (res && res.answer) || '답이 비어 있습니다.';
+      }).catch(function (err) {
+        if (btn) { btn.disabled = false; btn.textContent = '분석'; }
+        if (out) out.textContent = '실패: ' + err.message;
+      });
+    });
+  }
+
+  function pageFields(tab) {
+    function val(sel) { var el = $(sel); return el ? String(el.value || '').trim() : ''; }
+    var fields = {};
+    if (state.date && tab !== 'analytics' && tab !== 'devices' && tab !== 'settings') fields.date = state.date;
+    if (tab === 'calendar') {
+      fields.cal = state.calView || 'month';
+      fields.collector = val('#cal-collector');
+      fields.project = val('#cal-project');
+      fields.gap = val('#cal-gap');
+    } else if (tab === 'journal') {
+      fields.collector = val('#j-collector');
+      fields.agent = val('#j-agent');
+      fields.q = val('#j-q');
+      fields.outcome = val('#j-outcome');
+    } else if (tab === 'timeline') {
+      fields.range = state.tlRange || 'day';
+      fields.mode = state.tlMode || 'infra';
+      fields.collector = val('#tl-collector');
+      fields.agent = val('#tl-agent');
+      fields.q = val('#tl-q');
+    } else if (tab === 'projects') {
+      fields.days = String(state.projDays || 30);
+      fields.project = state.projFilter || '';
+      fields.collector = val('#proj-collector');
+      fields.agent = val('#proj-agent');
+      fields.q = val('#proj-q');
+    } else if (tab === 'analytics') {
+      fields.days = String(state.metricDays || 14);
+      fields.collector = val('#metric-collector');
+      fields.agent = val('#metric-agent');
+    }
+    return fields;
+  }
+  function sharePath(tab, fields) {
+    var keep = {
+      calendar: ['date', 'cal', 'collector', 'project', 'gap'],
+      journal: ['date', 'collector', 'agent', 'q', 'outcome'],
+      timeline: ['date', 'range', 'mode', 'collector', 'agent', 'q'],
+      projects: ['date', 'days', 'project', 'collector', 'agent', 'q'],
+      analytics: ['days', 'collector', 'agent']
+    };
+    var parts = [];
+    (keep[tab] || []).forEach(function (k) {
+      if (fields && fields[k]) parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(fields[k]));
+    });
+    return '/' + tab + (parts.length ? '?' + parts.join('&') : '');
+  }
+  function writePageURL(push) {
+    if (globalThis.__AGENTLOG_TEST__) return;
+    var path = sharePath(state.tab, pageFields(state.tab));
+    if (location.pathname + location.search === path) return;
+    history[push ? 'pushState' : 'replaceState']({ tab: state.tab }, '', path);
+  }
+  function applyPendingQuery() {
+    var q = state.pendingQuery;
+    if (!q) return;
+    state.pendingQuery = null;
+    var tab = state.tab;
+    if (q.get('date')) selectDate(q.get('date'));
+    function set(sel, key) { var el = $(sel); if (el && q.get(key) != null) el.value = q.get(key); }
+    if (tab === 'calendar') {
+      if (q.get('cal')) state.calView = q.get('cal');
+      set('#cal-collector', 'collector');
+      set('#cal-project', 'project');
+      set('#cal-gap', 'gap');
+    } else if (tab === 'journal') {
+      set('#j-collector', 'collector');
+      set('#j-agent', 'agent');
+      set('#j-q', 'q');
+      set('#j-outcome', 'outcome');
+    } else if (tab === 'timeline') {
+      if (q.get('range')) state.tlRange = q.get('range');
+      if (q.get('mode')) state.tlMode = q.get('mode');
+      set('#tl-collector', 'collector');
+      set('#tl-agent', 'agent');
+      set('#tl-q', 'q');
+    } else if (tab === 'projects') {
+      if (q.get('days')) state.projDays = Number(q.get('days')) || state.projDays;
+      if (q.get('project')) state.projFilter = q.get('project');
+      set('#proj-collector', 'collector');
+      set('#proj-agent', 'agent');
+      set('#proj-q', 'q');
+    } else if (tab === 'analytics') {
+      if (q.get('days')) state.metricDays = Number(q.get('days')) || state.metricDays;
+      set('#metric-collector', 'collector');
+      set('#metric-agent', 'agent');
+    }
+  }
+  function renderFilterBanner() {
+    var box = $('#filter-banner');
+    if (!box) return;
+    var chips = [];
+    function add(label) { if (label) chips.push(label); }
+    var tab = state.tab;
+    if (tab === 'journal') {
+      if ($('#j-q') && $('#j-q').value.trim()) add('검색 ' + $('#j-q').value.trim());
+      if ($('#j-agent') && $('#j-agent').value) add('에이전트 ' + $('#j-agent').value);
+      if ($('#j-collector') && $('#j-collector').value) add('기기');
+      if ($('#j-outcome') && $('#j-outcome').value) add(OUTCOME_LABEL[$('#j-outcome').value] || $('#j-outcome').value);
+    } else if (tab === 'timeline') {
+      if ($('#tl-q') && $('#tl-q').value.trim()) add('검색 ' + $('#tl-q').value.trim());
+      if ($('#tl-agent') && $('#tl-agent').value) add('에이전트 ' + $('#tl-agent').value);
+    } else if (tab === 'projects') {
+      if (state.projFilter) add('프로젝트 ' + state.projFilter);
+      if ($('#proj-q') && $('#proj-q').value.trim()) add('검색 ' + $('#proj-q').value.trim());
+    } else if (tab === 'calendar') {
+      if ($('#cal-project') && $('#cal-project').value.trim()) add('프로젝트 ' + $('#cal-project').value.trim());
+      Object.keys(state.agentsOff).forEach(function (id) { if (state.agentsOff[id]) add(famLabel(id) + ' 숨김'); });
+    } else if (tab === 'analytics') {
+      if ($('#metric-agent') && $('#metric-agent').value) add('에이전트 ' + $('#metric-agent').value);
+    }
+    clear(box);
+    if (!chips.length) { box.hidden = true; return; }
+    box.hidden = false;
+    chips.forEach(function (label) { box.appendChild(h('span', { class: 'chip' }, label)); });
+    box.appendChild(h('button', { class: 'btn btn-sm', type: 'button', id: 'filter-reset', onclick: resetFilters }, '필터 초기화'));
+  }
+  function resetFilters() {
+    ['#j-q', '#j-agent', '#j-collector', '#j-outcome', '#tl-q', '#tl-agent', '#tl-collector', '#proj-q', '#proj-agent', '#proj-collector', '#cal-project', '#cal-collector', '#cal-agent', '#metric-agent', '#metric-collector'].forEach(function (sel) {
+      var el = $(sel);
+      if (el) el.value = '';
+    });
+    state.projFilter = '';
+    state.agentsOff = {};
+    state.folderSel = '';
+    state.triageFilter = '';
+    loadTab(state.tab);
+    writePageURL(false);
+    renderFilterBanner();
+  }
+  function runGlobalSearch() {
+    var input = $('#global-q');
+    var box = $('#global-results');
+    if (!input || !box) return;
+    var q = input.value.trim();
+    if (!q) { box.hidden = true; clear(box); return; }
+    api('GET', '/search' + qs({ q: q, days: 90 })).then(function (r) {
+      clear(box);
+      var hits = asArray(r && r.hits);
+      if (!hits.length) box.appendChild(h('p', { class: 'body-sm muted' }, '결과 없음'));
+      hits.forEach(function (hit) {
+        box.appendChild(h('button', { class: 'search-hit', type: 'button', onclick: function () {
+          box.hidden = true;
+          openJournal({ date: hit.start_ts ? dayOf(hit.start_ts) : state.date, q: '', agent: hit.agent || '' });
+          openBlock(hit.block_id);
+        } }, (hit.project || '(미지정)') + ' · ' + (hit.title || '제목 없음')));
+      });
+      box.hidden = false;
+    }).catch(function (e) { if (!isAuthError(e)) toast('검색 실패: ' + e.message, true); });
+  }
+  function copyShareLink() {
+    writePageURL(false);
+    var url = location.origin + sharePath(state.tab, pageFields(state.tab));
+    copyText(url);
+  }
+  function batchSummaries() {
+    var status = $('#journal-batch-status');
+    var btn = $('#journal-batch');
+    var date = ($('#j-date') && $('#j-date').value) || state.date;
+    var done = 0, failed = 0;
+    if (btn) btn.disabled = true;
+    function step() {
+      if (status) status.textContent = '요약 생성 중… 성공 ' + done + ' · 실패 ' + failed;
+      return api('POST', '/llm/batch', { date: date, limit: 5 }).then(function (r) {
+        done += (r && r.succeeded) || 0;
+        failed += (r && r.failed) || 0;
+        if (r && r.remaining > 0 && r.processed > 0) return step();
+        if (status) status.textContent = '일괄 요약 완료 · 성공 ' + done + ' · 실패 ' + failed;
+        if (btn) btn.disabled = false;
+        loadJournal(true);
+      });
+    }
+    step().catch(function (e) {
+      if (btn) btn.disabled = false;
+      if (status) status.textContent = '실패: ' + e.message;
+    });
+  }
+  function renderFleetAlerts(alerts) {
+    var box = $('#fleet-alerts');
+    if (!box) return;
+    clear(box);
+    alerts = asArray(alerts);
+    if (!alerts.length) { box.hidden = true; return; }
+    box.hidden = false;
+    alerts.forEach(function (a) {
+      box.appendChild(h('p', { class: 'alert-banner', role: 'status' }, a.message || a.kind));
+    });
   }
 
   function boot() {
+    try { state.pendingQuery = new URLSearchParams(location.search); } catch (e) { state.pendingQuery = null; }
     loadVersion();
     loadSettings().catch(function () {}).then(function () {
       // The configured timezone decides what "today" means.
-      selectDate(todayISO());
+      if (state.pendingQuery && state.pendingQuery.get('date')) selectDate(state.pendingQuery.get('date'));
+      else selectDate(todayISO());
       initGap();
       renderLegend({}, '');
       loadCollectors().catch(function () {});
@@ -2961,7 +3475,16 @@
       AGENT_OPTIONS: AGENT_OPTIONS,
       RUNTIMES: RUNTIMES,
       famOf: famOf,
-      agentLabel: agentLabel
+      agentLabel: agentLabel,
+      tokenLabel: tokenLabel,
+      tokenSumLabel: tokenSumLabel,
+      fileCountOf: fileCountOf,
+      activityBits: activityBits,
+      pct: pct,
+      projectName: projectName,
+      deviceDisplayName: deviceDisplayName,
+      sharePath: sharePath,
+      setCollectors: function (list) { state.collectors = list; }
     };
   }
 })();
