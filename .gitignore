@@ -17,6 +17,10 @@ dist/
 /agentlog-server
 *.exe
 
+# Python bytecode from scripts/agentlog_agent_test.py
+__pycache__/
+*.pyc
+
 # Backups & editor temp files
 *.bak
 *.bak-*
