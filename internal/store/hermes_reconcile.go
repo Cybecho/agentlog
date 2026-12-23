@@ -77,22 +77,23 @@ type hermesRow struct {
 	reported protocol.TokenUsage
 }
 
+type hermesSnap struct {
+	id       string
+	cum, rep protocol.TokenUsage
+}
+
 // effectiveHermes computes the effective tokens per source_event_id. Rows that
 // are neither snap: nor hermes-backfill: keep their reported value.
 func effectiveHermes(rows []hermesRow) map[string]protocol.TokenUsage {
 	out := make(map[string]protocol.TokenUsage, len(rows))
 	var covered protocol.TokenUsage
-	type snap struct {
-		id       string
-		cum, rep protocol.TokenUsage
-	}
-	var snaps []snap
+	var snaps []hermesSnap
 	for _, r := range rows {
 		out[r.id] = r.reported
 		if strings.HasPrefix(r.id, hermesBackfillPrefix) {
 			covered.Add(r.reported)
 		} else if cum, ok := parseHermesSnapID(r.id); ok {
-			snaps = append(snaps, snap{r.id, cum, r.reported})
+			snaps = append(snaps, hermesSnap{r.id, cum, r.reported})
 		}
 	}
 	sort.Slice(snaps, func(i, j int) bool {
@@ -112,7 +113,57 @@ func effectiveHermes(rows []hermesRow) map[string]protocol.TokenUsage {
 		group(s.cum.Output+s.cum.Reasoning, &coveredOutput, &eff.Output, &eff.Reasoning)
 		out[s.id] = eff
 	}
+	capHermesThread(out, covered, snaps)
 	return out
+}
+
+// capMeasure is the all-counters size used by the thread cap: I+O+CR+CW.
+func capMeasure(u protocol.TokenUsage) int64 {
+	return u.Input + u.Output + u.CacheRead + u.CacheWrite
+}
+
+// capHermesThread is a final per-thread backstop for threads with backfill
+// rows. Hermes sometimes moves tokens between categories between a snapshot
+// and a later backfill, so coverage tracked by category can leave overlap. The
+// thread's total (backfill B plus effective snaps) must not exceed
+// max(B, largest snapshot cumulative), both measured as I+O+CR+CW. Only snap
+// rows are reduced, lowest cumulative first (they overlap the range the
+// backfill covers), counters in the order input, cache_read, cache_write,
+// output. Backfill rows and reasoning are never reduced. Threads without
+// backfill are left unchanged. The result depends only on the reported rows,
+// so recomputing from originals stays idempotent.
+func capHermesThread(out map[string]protocol.TokenUsage, backfill protocol.TokenUsage, snaps []hermesSnap) {
+	if len(snaps) == 0 || !hasBackfill(out) {
+		return
+	}
+	limit := capMeasure(backfill)
+	total := limit
+	for _, s := range snaps {
+		limit = max(limit, capMeasure(s.cum))
+		total += capMeasure(out[s.id])
+	}
+	excess := total - limit
+	for _, s := range snaps { // already sorted by cumulative total, ascending
+		if excess <= 0 {
+			break
+		}
+		eff := out[s.id]
+		for _, f := range []*int64{&eff.Input, &eff.CacheRead, &eff.CacheWrite, &eff.Output} {
+			cut := min(*f, excess)
+			*f -= cut
+			excess -= cut
+		}
+		out[s.id] = eff
+	}
+}
+
+func hasBackfill(out map[string]protocol.TokenUsage) bool {
+	for id := range out {
+		if strings.HasPrefix(id, hermesBackfillPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // group lowers the reported fields of one snapshot, proportionally, to the part

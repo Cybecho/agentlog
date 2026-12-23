@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Cybecho/agentlog/internal/adapters"
@@ -331,5 +332,114 @@ func TestHermesReconcileRecoversRowsFromOldBinary(t *testing.T) {
 	}
 	if st, err := s.ReconcileHermesUsage(ctx); err != nil || st.RowsChanged != 0 {
 		t.Fatalf("not idempotent: %+v %v", st, err)
+	}
+}
+
+// capCheck asserts the thread-cap invariant and that backfill rows are untouched.
+func capCheck(t *testing.T, name string, rows []hermesRow) map[string]protocol.TokenUsage {
+	t.Helper()
+	eff := effectiveHermes(rows)
+	var b protocol.TokenUsage
+	var maxCum, total int64
+	for _, r := range rows {
+		if strings.HasPrefix(r.id, hermesBackfillPrefix) {
+			b.Add(r.reported)
+			if eff[r.id] != r.reported {
+				t.Errorf("%s: backfill row %s changed: %+v", name, r.id, eff[r.id])
+			}
+		} else if cum, ok := parseHermesSnapID(r.id); ok {
+			maxCum = max(maxCum, capMeasure(cum))
+			if e := eff[r.id]; e.Input > r.reported.Input || e.Output > r.reported.Output || e.CacheRead > r.reported.CacheRead || e.CacheWrite > r.reported.CacheWrite || e.Reasoning > r.reported.Reasoning {
+				t.Errorf("%s: snap %s increased: %+v > %+v", name, r.id, e, r.reported)
+			}
+		}
+		total += capMeasure(eff[r.id])
+	}
+	if limit := max(capMeasure(b), maxCum); total > limit {
+		t.Errorf("%s: thread total %d exceeds max(B, max cum) = %d", name, total, limit)
+	}
+	return eff
+}
+
+func TestHermesThreadCapCategoryMoves(t *testing.T) {
+	// Example 1 (rehearsal): full snapshot, then a backfill that moved tokens into cache_read.
+	ex1 := []hermesRow{
+		{"snap:4023078:29154:0:0:0", protocol.TokenUsage{Input: 4023078, Output: 29154}},
+		{"hermes-backfill:s:1", protocol.TokenUsage{Input: 241661, Output: 20768, CacheRead: 3199488}},
+	}
+	eff := capCheck(t, "example 1", ex1)
+	if total := capMeasure(sumEff(eff)); total != 4023078+29154 {
+		t.Errorf("example 1 total = %d, want max cum %d", total, 4023078+29154)
+	}
+
+	// Example 2 (rehearsal): 24.7M backfill, then a smaller snapshot in other categories.
+	ex2 := []hermesRow{
+		{"hermes-backfill:s:1", protocol.TokenUsage{Input: 24_000_000, Output: 700_000}},
+		{"snap:257538:15926:3529216:0:0", protocol.TokenUsage{Input: 257538, Output: 15926, CacheRead: 3529216}},
+	}
+	eff = capCheck(t, "example 2", ex2)
+	if got := eff["snap:257538:15926:3529216:0:0"]; capMeasure(got) != 0 {
+		t.Errorf("example 2 snap keeps %+v, want 0 (covered by the 24.7M backfill)", got)
+	}
+
+	// Tokens moved across groups (prompt <-> output): the group rule alone keeps
+	// the snap prompt as uncovered; the cap removes it.
+	cross := []hermesRow{
+		{"hermes-backfill:s:1", protocol.TokenUsage{Input: 100, Output: 24_700_000}},
+		{"snap:257538:15926:3529216:0:0", protocol.TokenUsage{Input: 257538, Output: 15926, CacheRead: 3529216}},
+	}
+	eff = capCheck(t, "cross-group", cross)
+	if total := capMeasure(sumEff(eff)); total != 24_700_100 {
+		t.Errorf("cross-group total = %d, want B = 24700100", total)
+	}
+
+	// Growth after a backfill is still counted (cap = max snapshot cumulative).
+	growth := []hermesRow{
+		{"hermes-backfill:s:1", protocol.TokenUsage{Input: 1000, Output: 100}},
+		{"snap:1500:150:0:0:0", protocol.TokenUsage{Input: 500, Output: 50}},
+	}
+	if total := capMeasure(sumEff(capCheck(t, "growth", growth))); total != 1650 {
+		t.Errorf("growth total = %d, want 1650", total)
+	}
+
+	// No backfill: the cap does not apply (normal case unchanged), even if
+	// category moves make deltas exceed the largest cumulative.
+	noBackfill := []hermesRow{
+		{"snap:1000:0:0:0:0", tu(1000, 0)},
+		{"snap:0:1500:0:0:0", tu(0, 1500)},
+	}
+	if total := capMeasure(sumEff(effectiveHermes(noBackfill))); total != 2500 {
+		t.Errorf("no-backfill total = %d, want unchanged 2500 (a cap would give 1500)", total)
+	}
+}
+
+// The cap runs through the store path too: idempotent, originals preserved, no deletes.
+func TestHermesThreadCapInStore(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t)
+	registerTest(t, s, "c1", "tok1")
+	evs := []protocol.UsageEvent{
+		{Agent: "hermes", ThreadID: "s", SourceEventID: "snap:4023078:29154:0:0:0", EventTS: 10, Tokens: protocol.TokenUsage{Input: 4023078, Output: 29154}},
+		{Agent: "hermes", ThreadID: "s", SourceEventID: "hermes-backfill:s:1", EventTS: 20, Tokens: protocol.TokenUsage{Input: 241661, Output: 20768, CacheRead: 3199488}},
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := s.UpsertEvents(ctx, "c1", evs); err != nil {
+			t.Fatal(err)
+		}
+		if got := capMeasure(hermesTotal(t, s, "c1")); got != 4023078+29154 {
+			t.Fatalf("pass %d: stored total %d", i, got)
+		}
+	}
+	if st, err := s.ReconcileHermesUsage(ctx); err != nil || st.RowsChanged != 0 {
+		t.Fatalf("not idempotent: %+v %v", st, err)
+	}
+	var n int
+	var in int64
+	_ = s.db.QueryRow(`SELECT COUNT(*), SUM(input_tokens) FROM hermes_reported_events`).Scan(&n, &in)
+	if n != 2 || in != 4023078+241661 {
+		t.Fatalf("originals: n=%d input=%d", n, in)
+	}
+	if ev, _ := s.ListEvents(ctx, EventFilter{Agent: "hermes"}); len(ev) != 2 {
+		t.Fatalf("rows: %d", len(ev))
 	}
 }
