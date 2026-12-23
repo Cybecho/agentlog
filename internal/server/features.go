@@ -110,11 +110,15 @@ func (sv *service) anomalyGroups(ctx context.Context, p blocksParams, state stri
 	if err != nil {
 		return nil, err
 	}
-	resp, err := sv.queryBlocks(ctx, q, false)
+	_, loc, err := sv.settings(ctx)
 	if err != nil {
 		return nil, err
 	}
-	groups := blocks.GroupAnomalies(resp.Blocks)
+	bs, err := sv.collectBlocks(ctx, q, loc) // chunked for long ranges, uncached
+	if err != nil {
+		return nil, err
+	}
+	groups := blocks.GroupAnomalies(bs)
 	state = strings.ToLower(strings.TrimSpace(state))
 	if state == "" || !protocol.ValidTriage(state) {
 		return groups, nil

@@ -366,3 +366,69 @@ func TestAllTimeReadsMultiYear(t *testing.T) {
 		t.Fatalf("all-time metrics: all=%v bucket=%s points=%d blocks=%d", m.AllTime, m.Bucket, len(m.DailyTrend), m.TotalBlocks)
 	}
 }
+
+// /blocks and /anomalies over long (all-history) ranges are computed in
+// chunks, are not cached, and match a single engine pass.
+func TestLongRangeBlocksChunkedUncached(t *testing.T) {
+	e := newEnv(t, Config{AuthMode: AuthNone}, nil)
+	var offsets []int
+	for d := 0; d < 400; d += 3 {
+		offsets = append(offsets, d)
+	}
+	seedHistory(t, e, offsets)
+	ctx := context.Background()
+	cacheLen := func() int { return e.srv.svc.cache.len() }
+
+	before := cacheLen()
+	var got protocol.BlocksResponse
+	e.mustCode(e.do("GET", "/api/v1/blocks?from=all", nil, nil), 200).decode(t, &got)
+	var sum protocol.BlocksResponse
+	e.mustCode(e.do("GET", "/api/v1/blocks?from=all&summary_only=1", nil, nil), 200).decode(t, &sum)
+	var groups struct {
+		Groups []protocol.AnomalyGroup `json:"groups"`
+	}
+	e.mustCode(e.do("GET", "/api/v1/anomalies?from=all", nil, nil), 200).decode(t, &groups)
+	if groups.Groups == nil {
+		t.Fatal("anomalies from=all: missing groups")
+	}
+	if after := cacheLen(); after != before {
+		t.Fatalf("long-range responses were cached: %d -> %d entries", before, after)
+	}
+	if len(got.Blocks) != len(offsets) || len(sum.Blocks) != len(offsets) {
+		t.Fatalf("blocks=%d summary=%d want %d", len(got.Blocks), len(sum.Blocks), len(offsets))
+	}
+
+	// Same blocks and totals as one engine pass over the same range.
+	st, _, _ := e.srv.svc.settings(ctx)
+	single, err := e.srv.svc.queryBlocks(ctx, blocks.Query{FromTS: got.FromTS, ToTS: got.ToTS, IdleGapMin: st.IdleGapMinutes, Timezone: st.Timezone}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(single.Blocks) != len(got.Blocks) || !reflect.DeepEqual(single.TotalTokens, got.TotalTokens) || !reflect.DeepEqual(single.TokensByAgent, got.TokensByAgent) {
+		t.Fatalf("chunked totals differ: got %+v/%+v want %+v/%+v", got.TotalTokens, got.TokensByAgent, single.TotalTokens, single.TokensByAgent)
+	}
+	for i := range single.Blocks {
+		g, w := got.Blocks[i], single.Blocks[i]
+		if g.BlockID != w.BlockID || g.EvidenceHash != w.EvidenceHash || g.Tokens != w.Tokens || g.Outcome != w.Outcome {
+			t.Fatalf("block %d differs: got %s want %s", i, g.BlockID, w.BlockID)
+		}
+	}
+	if got.FromTS != localMidnight(time.Unix(e.now.Load()-399*86400, 0), kstLoc(t)).Unix() || got.Timezone != st.Timezone || got.IdleGapMin != st.IdleGapMinutes {
+		t.Fatalf("response range metadata: %+v", got)
+	}
+	nAnom := 0
+	for _, b := range got.Blocks {
+		if len(b.Anomalies) > 0 {
+			nAnom++
+		}
+	}
+	if len(got.Anomalies) != nAnom {
+		t.Fatalf("anomalies=%d, blocks with anomalies=%d", len(got.Anomalies), nAnom)
+	}
+
+	// Short ranges keep using the cache.
+	e.mustCode(e.do("GET", "/api/v1/blocks?from=2026-12-01&to=2026-12-10", nil, nil), 200)
+	if cacheLen() <= before {
+		t.Fatalf("short-range /blocks not cached: %d -> %d", before, cacheLen())
+	}
+}

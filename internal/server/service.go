@@ -707,6 +707,13 @@ func (sv *service) blocks(ctx context.Context, p blocksParams) (protocol.BlocksR
 	if err != nil {
 		return protocol.BlocksResponse{}, err
 	}
+	_, loc, err := sv.settings(ctx)
+	if err != nil {
+		return protocol.BlocksResponse{}, err
+	}
+	if isLongRange(q, loc) {
+		return sv.collectBlocksResponse(ctx, q, loc) // chunked, uncached
+	}
 	return sv.computeBlocks(ctx, q)
 }
 
@@ -718,10 +725,21 @@ func (sv *service) blocksJSON(ctx context.Context, p blocksParams) (*jsonBody, e
 		return nil, err
 	}
 	key := fmt.Sprintf("blocks.json|%t|%s", p.SummaryOnly, blocksCacheKey(q))
-	// Very long ranges are not cached: each response holds most of the history.
-	long := q.ToTS-q.FromTS > int64(chunkThresholdDays+1)*86400
+	_, loc, err := sv.settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Long (e.g. all-history) ranges are computed in chunks and not cached:
+	// each response holds most of the history.
+	long := isLongRange(q, loc)
 	build := func() (any, error) {
-		resp, err := sv.queryBlocks(ctx, q, !long)
+		var resp protocol.BlocksResponse
+		var err error
+		if long {
+			resp, err = sv.collectBlocksResponse(ctx, q, loc)
+		} else {
+			resp, err = sv.queryBlocks(ctx, q, true)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -72,8 +72,8 @@ func TestIndexRendersShell(t *testing.T) {
 	assertContains(t, "index.html", index,
 		`<title>AgentLog</title>`,
 		// Root-absolute so nested SPA routes such as /devices/abc still load.
-		`href="/app.css"`,
-		`src="/app.js"`,
+		`href="/app.css?v=`,
+		`src="/app.js?v=`,
 		`family=Alata`, `family=Instrument+Sans`, `family=Spline+Sans+Mono`, `family=Material+Symbols+Outlined`,
 		`class="mobile-header"`, `id="mobile-menu"`, `id="mobile-theme-btn"`,
 		`id="brand-version"`, `aria-label="주 메뉴"`, `id="nav-fleet-count"`,
@@ -423,4 +423,22 @@ func TestUsabilityAffordances(t *testing.T) {
 		"applyPendingQuery();\n    writePageURL(!!push);\n    loadTab(tab);",
 		`function shortcut(e)`, `function emptyDay(`, `function errorBox(`, `localStorage.setItem('agentlog.prefs'`,
 	)
+}
+
+func TestIndexVersionsAssetURLs(t *testing.T) {
+	h := NewHandler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	body := rec.Body.String()
+	for _, name := range []string{"app.css", "app.js"} {
+		m := regexp.MustCompile(`"(/` + regexp.QuoteMeta(name) + `\?v=[0-9a-f]{12})"`).FindStringSubmatch(body)
+		if m == nil {
+			t.Fatalf("index does not version %s", name)
+		}
+		asset := httptest.NewRecorder()
+		h.ServeHTTP(asset, httptest.NewRequest(http.MethodGet, m[1], nil))
+		if asset.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", m[1], asset.Code)
+		}
+	}
 }

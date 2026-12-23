@@ -6,7 +6,9 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
+	"fmt"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -39,6 +41,18 @@ func NewHandler() http.Handler {
 	index, err := fs.ReadFile(sub, "index.html")
 	if err != nil {
 		panic("web: embedded index.html missing: " + err.Error())
+	}
+	// Version the asset URLs by content. A proxy in front of the server may
+	// replace our no-cache header with a long browser TTL (Cloudflare does), and
+	// without this a browser would run the previous app.js against the new page.
+	for _, name := range []string{"app.css", "app.js"} {
+		data, err := fs.ReadFile(sub, name)
+		if err != nil {
+			panic("web: embedded " + name + " missing: " + err.Error())
+		}
+		sum := sha256.Sum256(data)
+		ref := `"/` + name
+		index = bytes.ReplaceAll(index, []byte(ref+`"`), []byte(fmt.Sprintf(`%s?v=%x"`, ref, sum[:6])))
 	}
 	return &handler{files: sub, index: index}
 }
