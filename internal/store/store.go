@@ -140,6 +140,9 @@ type Repository interface {
 	ListEvents(ctx context.Context, f EventFilter) ([]protocol.UsageEvent, error)
 	TokenTotals(ctx context.Context, f EventFilter) ([]TokenTotal, error)
 	ActivityDays(ctx context.Context, from, to int64, loc *time.Location) (int64, int64, []protocol.ActivityDay, error)
+	// EarliestEventTS returns the earliest usage event timestamp (0 when
+	// there is no data); index-backed. See range.go.
+	EarliestEventTS(ctx context.Context) (int64, error)
 
 	// Block summaries
 	GetBlockSummaries(ctx context.Context, blockIDs []string) (map[string]BlockSummary, error)

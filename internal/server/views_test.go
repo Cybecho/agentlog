@@ -163,10 +163,12 @@ func TestTimelineView(t *testing.T) {
 		t.Fatalf("collector filter: %+v", f.InfraLanes)
 	}
 
-	for _, bad := range []string{"date=2026-13-01", "date=yesterday", "days=0", "days=181", "from=2026-01-01&to=2026-12-01", "merge_projects=maybe", "idle_gap=0", "from=2026-12-10&to=2026-12-01"} {
+	for _, bad := range []string{"date=2026-13-01", "date=yesterday", "days=0", "days=abc", "merge_projects=maybe", "idle_gap=0", "from=2026-12-10&to=2026-12-01"} {
 		e.mustCode(e.do("GET", "/api/v1/views/timeline?"+bad, nil, nil), 400)
 	}
-	e.mustCode(e.do("GET", "/api/v1/views/timeline?from=2026-06-14&to=2026-12-10", nil, nil), 200)
+	for _, ok := range []string{"from=2026-06-14&to=2026-12-10", "days=181", "from=2026-01-01&to=2026-12-01", "days=all", "from=all"} {
+		e.mustCode(e.do("GET", "/api/v1/views/timeline?"+ok, nil, nil), 200)
+	}
 }
 
 func findFolder(nodes []protocol.FolderNode, path string) *protocol.FolderNode {
@@ -261,7 +263,13 @@ func TestProjectsView(t *testing.T) {
 		t.Fatalf("after ingest tokens=%d", got)
 	}
 
-	for _, bad := range []string{"days=181", "date=2026-02-30", "from=2026-01-01&to=2026-12-31", "merge_projects=nope"} {
+	for _, ok := range []string{"days=181", "from=2026-01-01&to=2026-12-31", "days=all", "from=all&to=2026-12-10"} {
+		e.mustCode(e.do("GET", "/api/v1/views/projects?"+ok, nil, nil), 200)
+	}
+	if got := e.projects("/api/v1/views/projects?days=all").TotalTokens.Input; got != 1211 {
+		t.Fatalf("days=all tokens=%d", got)
+	}
+	for _, bad := range []string{"days=0", "date=2026-02-30", "merge_projects=nope"} {
 		e.mustCode(e.do("GET", "/api/v1/views/projects?"+bad, nil, nil), 400)
 	}
 

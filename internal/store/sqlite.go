@@ -65,6 +65,10 @@ func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := s.ReconcileHermesUsage(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -511,7 +515,10 @@ func (s *SQLiteStore) UpsertEvents(ctx context.Context, collectorID string, even
 	var n int
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		n, err = upsertEvents(ctx, tx, collectorID, events)
+		if n, err = upsertEvents(ctx, tx, collectorID, events); err != nil {
+			return err
+		}
+		_, err = reconcileHermesIngest(ctx, tx, collectorID, events, s.now().Unix())
 		return err
 	})
 	if err != nil {
@@ -552,7 +559,10 @@ func (s *SQLiteStore) Ingest(ctx context.Context, collectorID string, hb *protoc
 		if err != nil {
 			return err
 		}
-		r.AcceptedEvents, err = upsertEvents(ctx, tx, collectorID, events)
+		if r.AcceptedEvents, err = upsertEvents(ctx, tx, collectorID, events); err != nil {
+			return err
+		}
+		_, err = reconcileHermesIngest(ctx, tx, collectorID, events, now)
 		return err
 	})
 	if err != nil {

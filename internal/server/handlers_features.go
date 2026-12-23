@@ -2,8 +2,6 @@ package server
 
 import (
 	"net/http"
-	"strconv"
-	"strings"
 )
 
 func (s *Server) handleSetOutcome(w http.ResponseWriter, r *http.Request) {
@@ -44,8 +42,7 @@ func (s *Server) handleTriage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
-	days, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("days")))
-	hits, err := s.svc.searchBlocks(r.Context(), r.URL.Query().Get("q"), days)
+	hits, err := s.svc.searchBlocks(r.Context(), r.URL.Query().Get("q"), r.URL.Query().Get("days"))
 	if err != nil {
 		s.writeError(w, r, err)
 		return

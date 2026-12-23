@@ -376,12 +376,16 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) handleActivityDays(w http.ResponseWriter, r *http.Request) {
 	months := 6
-	if raw := r.URL.Query().Get("months"); raw != "" {
-		var err error
-		months, err = strconv.Atoi(raw)
-		if err != nil || months < 1 || months > 24 {
-			s.writeError(w, r, errBadRequest("months must be between 1 and 24"))
-			return
+	if raw := strings.TrimSpace(r.URL.Query().Get("months")); raw != "" {
+		if isAllToken(raw) {
+			months = 0 // all time
+		} else {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > maxRangeMonths {
+				s.writeError(w, r, errBadRequest(`months must be a positive integer or "all"`))
+				return
+			}
+			months = n
 		}
 	}
 	resp, err := s.svc.activityDays(r.Context(), months)
@@ -398,7 +402,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.cfg.LogBuffer.Query(q.Get("level"), q.Get("event"), q.Get("q"), limit))
 }
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	b, err := s.svc.metricsJSON(r.Context(), paramsFrom(r), r.URL.Query().Get("days"))
+	b, err := s.svc.metricsJSON(r.Context(), paramsFrom(r), r.URL.Query().Get("days"), r.URL.Query().Get("bucket"))
 	if err != nil {
 		s.writeError(w, r, err)
 		return

@@ -128,7 +128,9 @@ func (sv *service) anomalyGroups(ctx context.Context, p blocksParams, state stri
 	return filtered, nil
 }
 
-func (sv *service) searchBlocks(ctx context.Context, q string, days int) ([]protocol.SearchHit, error) {
+// searchBlocks returns the newest matching blocks within the last days days
+// (days=all searches the whole history; empty or invalid defaults to 90).
+func (sv *service) searchBlocks(ctx context.Context, q, daysParam string) ([]protocol.SearchHit, error) {
 	q = strings.TrimSpace(q)
 	if q == "" {
 		return []protocol.SearchHit{}, nil
@@ -136,30 +138,44 @@ func (sv *service) searchBlocks(ctx context.Context, q string, days int) ([]prot
 	if len(q) > 200 {
 		return nil, errBadRequest("q is too long")
 	}
-	if days < 1 || days > 180 {
-		days = 90
+	days, all, err := parseDaysParam(daysParam, 90)
+	if err != nil {
+		days, all = 90, false // lenient: search never fails on a bad days value
 	}
 	st, loc, err := sv.settings(ctx)
 	if err != nil {
 		return nil, err
 	}
-	now := sv.now().In(loc)
-	to := now.Unix() + 1
-	from := to - int64(days)*86400
-	resp, err := sv.queryBlocks(ctx, blocks.Query{
-		FromTS: from, ToTS: to, IdleGapMin: st.IdleGapMinutes, Timezone: st.Timezone, Q: q,
-	}, false)
-	if err != nil {
-		return nil, err
+	to := sv.now().Unix() + 1
+	from := to - days*86400
+	if all {
+		if from, err = sv.allTimeFrom(ctx, loc); err != nil {
+			return nil, err
+		}
 	}
 	const limit = 30
-	hits := make([]protocol.SearchHit, 0, min(limit, len(resp.Blocks)))
-	for i := len(resp.Blocks) - 1; i >= 0 && len(hits) < limit; i-- {
-		b := resp.Blocks[i]
-		hits = append(hits, protocol.SearchHit{
-			BlockID: b.BlockID, Agent: b.Agent, Project: b.Project, Title: b.Title,
-			StartTS: b.StartTS, EndTS: b.EndTS, Outcome: b.Outcome, FileCount: b.FileCount,
-		})
+	hits := make([]protocol.SearchHit, 0, limit)
+	// Walk backwards in monthly windows and stop once enough hits are found,
+	// so all-history searches stay cheap when recent matches exist.
+	for end := to; end > from && len(hits) < limit; {
+		start := max(from, localMidnight(time.Unix(end-1, 0), loc).AddDate(0, 0, -metricsChunkDays+1).Unix())
+		resp, err := sv.queryBlocks(ctx, blocks.Query{
+			FromTS: start, ToTS: end, IdleGapMin: st.IdleGapMinutes, Timezone: st.Timezone, Q: q,
+		}, false)
+		if err != nil {
+			return nil, err
+		}
+		for i := len(resp.Blocks) - 1; i >= 0 && len(hits) < limit; i-- {
+			b := resp.Blocks[i]
+			hits = append(hits, protocol.SearchHit{
+				BlockID: b.BlockID, Agent: b.Agent, Project: b.Project, Title: b.Title,
+				StartTS: b.StartTS, EndTS: b.EndTS, Outcome: b.Outcome, FileCount: b.FileCount,
+			})
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end = start
 	}
 	return hits, nil
 }
@@ -200,7 +216,7 @@ func (sv *service) llmBatch(ctx context.Context, req batchRequest) (summarizer.B
 	if err != nil {
 		return summarizer.BatchResult{}, err
 	}
-	from, to, err := rangeFromRequest(req.Date, req.From, req.To, loc, sv.now())
+	from, to, err := rangeFromRequest(req.Date, req.From, req.To, loc, sv.now(), func() (int64, error) { return sv.allTimeFrom(ctx, loc) })
 	if err != nil {
 		return summarizer.BatchResult{}, err
 	}
@@ -225,7 +241,7 @@ func (sv *service) llmAsk(ctx context.Context, req askRequest) (summarizer.AskRe
 	if !summarizer.IsEnabled(st.LLM) && strings.TrimSpace(st.LLM.BaseURL) == "" {
 		return summarizer.AskResult{}, errLLMDisabled
 	}
-	from, to, err := rangeFromRequest(req.Date, req.From, req.To, loc, sv.now())
+	from, to, err := rangeFromRequest(req.Date, req.From, req.To, loc, sv.now(), func() (int64, error) { return sv.allTimeFrom(ctx, loc) })
 	if err != nil {
 		return summarizer.AskResult{}, err
 	}
@@ -284,7 +300,9 @@ func hasAnomalyCode(b protocol.WorkBlock, code string) bool {
 	return false
 }
 
-func rangeFromRequest(date, from, to string, loc *time.Location, now time.Time) (time.Time, time.Time, error) {
+// rangeFromRequest resolves date | from/to (YYYY-MM-DD, to inclusive) into
+// [start, end). There is no maximum range; from=all starts at allFrom().
+func rangeFromRequest(date, from, to string, loc *time.Location, now time.Time, allFrom func() (int64, error)) (time.Time, time.Time, error) {
 	date = strings.TrimSpace(date)
 	if date != "" {
 		day, err := time.ParseInLocation("2006-01-02", date, loc)
@@ -298,6 +316,15 @@ func rangeFromRequest(date, from, to string, loc *time.Location, now time.Time) 
 	if strings.TrimSpace(from) == "" {
 		n := now.In(loc)
 		start = time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, loc)
+	} else if isAllToken(from) {
+		f, ferr := allFrom()
+		if ferr != nil {
+			return time.Time{}, time.Time{}, ferr
+		}
+		start = time.Unix(f, 0).In(loc)
+		if strings.TrimSpace(to) == "" { // from=all alone means "through today"
+			to = localMidnight(now, loc).Format("2006-01-02")
+		}
 	} else if start, err = time.ParseInLocation("2006-01-02", strings.TrimSpace(from), loc); err != nil {
 		return time.Time{}, time.Time{}, errBadRequest("from must be YYYY-MM-DD")
 	}
@@ -310,9 +337,6 @@ func rangeFromRequest(date, from, to string, loc *time.Location, now time.Time) 
 	}
 	if !start.Before(end) {
 		return time.Time{}, time.Time{}, errBadRequest("from must be before to")
-	}
-	if end.Sub(start) > 180*24*time.Hour {
-		return time.Time{}, time.Time{}, errBadRequest("range must not exceed 180 days")
 	}
 	return start, end, nil
 }

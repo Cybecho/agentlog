@@ -218,6 +218,12 @@
     if (sd === ed) return fmtTime(start) + '–' + fmtTime(end);
     return fmtDateTime(start) + '–' + fmtDateTime(end);
   }
+  /** Range that always carries the date: for lists that span several days. */
+  function fmtSpan(start, end) {
+    if (!start) return '-';
+    if (dayOf(start) === dayOf(end || start)) return fmtDateTime(start) + '–' + fmtTime(end || start);
+    return fmtRange(start, end);
+  }
   /** Seconds between the minute-truncated clocks, matching the printed range. */
   function clockSpanSec(start, end) {
     var s = tzParts(start), e = tzParts(end || start);
@@ -485,7 +491,8 @@
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    return fetch(API + path, opts).then(function (res) {
+    busy(1);
+    return fetch(API + path, opts).finally(function () { busy(-1); }).then(function (res) {
       if (res.status === 401 && path.indexOf('/auth/') !== 0) {
         showLogin();
         throw new Error('로그인이 필요합니다');
@@ -501,6 +508,16 @@
         return data;
       });
     });
+  }
+  /** Global progress bar while any request is in flight (shown after a short delay by CSS). */
+  var inflight = 0;
+  function busy(n) {
+    inflight = Math.max(0, inflight + n);
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.classList.toggle('is-busy', inflight > 0);
+      var main = document.getElementById('main');
+      if (main) main.setAttribute('aria-busy', String(inflight > 0));
+    }
   }
   function qs(params) {
     var parts = [];
@@ -615,6 +632,7 @@
   }
   function setTab(tab, push) {
     if (TABS.indexOf(tab) < 0) tab = 'calendar';
+    var changed = state.tab !== tab;
     state.tab = tab;
     $all('.nav-item').forEach(function (a) {
       if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page');
@@ -622,18 +640,25 @@
     });
     TABS.forEach(function (t) { $('#view-' + t).hidden = t !== tab; });
     closeSidebar();
+    closeSearch();
     renderLegend({}, '불러오는 중');
-    window.scrollTo(0, 0);
-    loadTab(tab);
+    if (changed || push) window.scrollTo(0, 0);
+    // The URL query (deep link, reload, Back) must be applied before the
+    // header and the push, or the old period is drawn and recorded.
+    applyPendingQuery();
     writePageURL(!!push);
+    loadTab(tab);
     renderFilterBanner();
   }
+  /** Records a navigation step (period, view, date) so Back returns to it. */
+  function navStep() { writePageURL(true); state.navPush = false; }
   function loadTab(tab) {
     if (state.auth.mode === 'password' && !state.auth.authenticated) return;
     clearInterval(state.logTimer);
+    applyPendingQuery();
+    savePrefs();
     renderHeader();
     renderMiniCalendar();
-    applyPendingQuery();
     if (tab === 'calendar') ensureCollectors().then(loadCalendar);
     else if (tab === 'timeline') ensureCollectors().then(function () { loadTimeline(); });
     else if (tab === 'projects') ensureCollectors().then(function () { loadProjects(); });
@@ -653,28 +678,66 @@
     else if (tab === 'journal') title = dayLabel(state.date);
     else if (tab === 'analytics') {
       var r = metricRange();
-      title = '통계 및 BI · ' + (state.metricOffset ? mmdd(r.from) + ' – ' + mmdd(r.to) : '최근 ' + state.metricDays + '일');
+      title = '통계 및 BI · ' + (isAll(state.metricDays) ? allRangeLabel(state.metrics) : state.metricOffset ? mmdd(r.from) + ' – ' + mmdd(r.to) : '최근 ' + state.metricDays + '일');
     } else if (gantt) {
       title = (state.tlMode === 'infra' ? '인프라 간트 · ' : '프로젝트 간트 · ') +
-        (state.tlRange === 'day' ? dayLabel(state.date) : state.tlRange === 'week' ? weekLabel(state.date) : monthLabel(state.date));
+        (state.tlRange === 'all' ? allRangeLabel(state.tlData) : state.tlRange === 'day' ? dayLabel(state.date) : state.tlRange === 'week' ? weekLabel(state.date) : monthLabel(state.date));
     } else if (explorer) {
       var pr = projRange();
-      title = '프로젝트 · 폴더 · ' + (state.projDays === 1 ? dayLabel(pr.to) : state.projOffset ? mmdd(pr.from) + ' – ' + mmdd(pr.to) : '최근 ' + state.projDays + '일');
+      title = '프로젝트 · 폴더 · ' + (isAll(state.projDays) ? allRangeLabel(state.projData) : state.projDays === 1 ? dayLabel(pr.to) : state.projOffset ? mmdd(pr.from) + ' – ' + mmdd(pr.to) : '최근 ' + state.projDays + '일');
     } else if (tab === 'devices') title = '기기 및 페어링';
     $('#page-title').textContent = title;
-    document.title = 'AgentLog';
-    $('#period-nav').hidden = !dated;
-    $('#nav-today').hidden = !dated;
-    $('#view-switcher').hidden = !dated || gantt || explorer;
+    document.title = (tab === 'settings' ? '설정' : title) + ' · AgentLog';
+    // "전체" has no previous/next period.
+    var allTime = (tab === 'analytics' && isAll(state.metricDays)) || (explorer && isAll(state.projDays)) || (gantt && state.tlRange === 'all');
+    $('#period-nav').hidden = !dated || allTime;
+    $('#nav-today').hidden = !dated || allTime;
+    // 월간/주간/일간 only switches the calendar and the journal.
+    $('#view-switcher').hidden = !(tab === 'calendar' || tab === 'journal');
     $('#tl-range-switcher').hidden = !gantt;
     $('#header-export').hidden = !dated;
     $all('#tl-range-switcher button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.range === state.tlRange)); });
     var view = currentView();
     $all('#view-switcher button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.view === view)); });
     var unit = tab === 'calendar' ? (state.calView === 'month' ? '달' : '주') : tab === 'journal' ? '날짜'
-      : gantt ? { day: '날짜', week: '주', month: '달' }[state.tlRange] : '기간';
-    $('#nav-prev').setAttribute('aria-label', '이전 ' + unit);
-    $('#nav-next').setAttribute('aria-label', '다음 ' + unit);
+      : gantt ? ({ day: '날짜', week: '주', month: '달' }[state.tlRange] || '기간') : '기간';
+    $('#nav-prev').setAttribute('aria-label', '이전 ' + unit + ' (←)');
+    $('#nav-next').setAttribute('aria-label', '다음 ' + unit + ' (→)');
+    $('#nav-prev').title = '이전 ' + unit + ' (←)';
+    $('#nav-next').title = '다음 ' + unit + ' (→)';
+    // Do not offer a future period that cannot have data.
+    var atNow = (tab === 'analytics' && !state.metricOffset) || (explorer && !state.projOffset);
+    $('#nav-next').disabled = atNow;
+  }
+
+  // ---------------------------------------------------------------- all-time ranges
+  function isAll(v) { return v === 'all'; }
+  /** "전체 기간" plus the resolved span once the server answered. */
+  function allRangeLabel(data) {
+    if (data && data.from_ts && data.to_ts) {
+      var from = dayOf(data.from_ts), to = dayOf(Math.max(data.from_ts, data.to_ts - 1));
+      return '전체 기간 (' + from.replace(/-/g, '.') + ' – ' + to.replace(/-/g, '.') + ')';
+    }
+    return '전체 기간';
+  }
+
+  // ---------------------------------------------------------------- remembered choices
+  var PREF_KEYS = ['calView', 'tlRange', 'tlMode', 'tlColor', 'projDays', 'projMerge', 'metricDays'];
+  function loadPrefs() {
+    try {
+      var p = JSON.parse(localStorage.getItem('agentlog.prefs') || '{}');
+      PREF_KEYS.forEach(function (k) { if (p[k] !== undefined && p[k] !== null) state[k] = p[k]; });
+    } catch (e) {}
+    if (['month', 'week'].indexOf(state.calView) < 0) state.calView = 'month';
+    if (['day', 'week', 'month', 'all'].indexOf(state.tlRange) < 0) state.tlRange = 'day';
+    if (!validSpan(state.projDays)) state.projDays = 30;
+    if (!validSpan(state.metricDays) || state.metricDays === 1) state.metricDays = 14;
+  }
+  function validSpan(v) { return v === 'all' || [1, 7, 14, 30, 90].indexOf(Number(v)) >= 0; }
+  function savePrefs() {
+    var p = {};
+    PREF_KEYS.forEach(function (k) { p[k] = state[k]; });
+    try { localStorage.setItem('agentlog.prefs', JSON.stringify(p)); } catch (e) {}
   }
 
   function selectDate(iso) {
@@ -686,7 +749,26 @@
     selectDate(iso);
     setTab('journal', true);
   }
+  /** Mini calendar / heatmap click: move the current dated view to that day. */
+  function goToDay(iso) {
+    var tab = state.tab;
+    if (tab === 'calendar' || tab === 'timeline') {
+      selectDate(iso);
+      if (tab === 'timeline' && state.tlRange === 'all') state.tlRange = 'day';
+      closeSidebar();
+      navStep();
+      loadTab(tab);
+    } else {
+      openDay(iso);
+    }
+  }
   function movePeriod(n) {
+    if ($('#period-nav').hidden || (n > 0 && $('#nav-next').disabled)) return;
+    state.navPush = true; // the reload inside records the new period as a history step
+    movePeriodRaw(n);
+    navStep();
+  }
+  function movePeriodRaw(n) {
     if (state.tab === 'calendar') {
       selectDate(state.calView === 'month' ? shiftMonth(state.date, n) : shiftISO(state.date, n * 7));
       loadTab('calendar');
@@ -710,12 +792,52 @@
     state.metricOffset = 0;
     state.projOffset = 0;
     state.weekScrolled = '';
+    navStep();
     loadTab(state.tab);
   }
   function switchView(view) {
     if (view === 'day') { setTab('journal', true); return; }
     state.calView = view;
+    savePrefs();
     setTab('calendar', true);
+  }
+
+  // ---------------------------------------------------------------- empty-day guidance
+  /** Nearest day with recorded activity before (dir<0) or after (dir>0) iso. */
+  function nearestActiveDay(iso, dir) {
+    var days = Object.keys(state.activeDays || {}).sort();
+    if (dir < 0) { for (var i = days.length - 1; i >= 0; i--) if (days[i] < iso) return days[i]; }
+    else { for (var j = 0; j < days.length; j++) if (days[j] > iso) return days[j]; }
+    return '';
+  }
+  function ensureActiveDays() {
+    if (state.activeDays) return Promise.resolve(state.activeDays);
+    return cachedGet('/activity-days?months=all', CACHE_TTL_HISTORY).then(function (r) {
+      state.activeDays = activityMap(r);
+      return state.activeDays;
+    }, function () { return {}; });
+  }
+  /** Empty state for a single day, with one-click jumps to the nearest active days. */
+  function emptyDay(msg, iso, go) {
+    var box = h('div', { class: 'empty empty-day' }, h('p', null, msg));
+    var row = h('div', { class: 'row wrap gap-sm center-row' });
+    box.appendChild(row);
+    ensureActiveDays().then(function () {
+      var prev = nearestActiveDay(iso, -1), next = nearestActiveDay(iso, 1);
+      if (prev) row.appendChild(h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { go(prev); } }, icon('chevron_left'), '이전 기록일 · ' + mmdd(prev)));
+      if (next) row.appendChild(h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { go(next); } }, '다음 기록일 · ' + mmdd(next), icon('chevron_right')));
+      if (!prev && !next) row.appendChild(h('span', { class: 'body-sm muted' }, '아직 수집된 기록이 없습니다. [기기 및 페어링]에서 기기를 연결하세요.'));
+    });
+    return box;
+  }
+  function jumpJournal(iso) { selectDate(iso); navStep(); loadTab('journal'); }
+  function jumpTimeline(iso) { selectDate(iso); navStep(); loadTab('timeline'); }
+
+  /** Inline error with a retry button instead of a disappearing toast. */
+  function errorBox(msg, retry) {
+    return h('div', { class: 'empty is-error', role: 'alert' },
+      h('p', null, msg),
+      retry ? h('button', { class: 'btn btn-sm', type: 'button', onclick: retry }, icon('refresh'), '다시 시도') : null);
   }
 
   function openSidebar() {
@@ -769,7 +891,7 @@
       for (var d = 1; d <= last; d++) {
         (function (iso, n) {
           var cls = 'mini-day' + (active[iso] ? ' active' : '') + (iso === today ? ' today' : '') + (iso === state.date ? ' selected' : '');
-          grid.appendChild(h('button', { class: cls, type: 'button', 'aria-label': dayLabel(iso) + ' 일지 보기' + (active[iso] ? ' (활동 있음)' : ''), onclick: function () { openDay(iso); } }, n));
+          grid.appendChild(h('button', { class: cls, type: 'button', 'aria-current': iso === state.date ? 'date' : null, 'aria-label': dayLabel(iso) + (state.tab === 'calendar' || state.tab === 'timeline' ? ' 보기' : ' 일지 보기') + (active[iso] ? ' (활동 있음)' : ''), onclick: function () { goToDay(iso); } }, n));
         })(month + '-' + pad2(d), d);
       }
     }
@@ -843,11 +965,12 @@
     var cols = activeCollectors();
     ['#cal-collector', '#j-collector', '#tl-collector', '#proj-collector', '#metric-collector', '#exp-collector'].forEach(function (sel) {
       var s = $(sel);
-      var cur = s.value;
+      var cur = s.dataset.want || s.value;
       clear(s).appendChild(h('option', { value: '' }, '모든 기기 (' + cols.length + ')'));
       cols.forEach(function (c) { s.appendChild(h('option', { value: c.id }, collectorOptionLabel(c))); });
       s.value = cur;
       if (s.selectedIndex < 0) s.value = '';
+      if (s.value === cur || cols.length) delete s.dataset.want;
     });
   }
   function fillAgentSelects() {
@@ -865,6 +988,8 @@
         state.agentsOff[f.id] = !state.agentsOff[f.id];
         syncAgentFilter();
         renderCalendar();
+        writePageURL(false);
+        renderFilterBanner();
       } }, h('span', { class: 'dot', 'aria-hidden': 'true' }), f.label));
     });
   }
@@ -879,6 +1004,8 @@
     if (fam) FAMILIES.forEach(function (f) { if (f.id !== fam) state.agentsOff[f.id] = true; });
     syncAgentFilter();
     renderCalendar();
+    writePageURL(false);
+    renderFilterBanner();
   }
 
   // ---------------------------------------------------------------- calendar
@@ -901,6 +1028,7 @@
   }
 
   function loadCalendar(force) {
+    writePageURL(false);
     var month = state.calView === 'month';
     var range = calRange();
     var params = {
@@ -1109,7 +1237,7 @@
     var title = b.title || b.project || agentLabel(b.agent);
     var tip = title + ' · ' + agentLabel(b.agent) + ' · ' + machine + ' · ' + fmtRange(b.start_ts, b.end_ts) + (hasAnomaly(b) ? ' · ' + anomalyText(b) : '');
     return h('button', {
-      class: 'week-block ' + agClass(b.agent), type: 'button', title: tip, 'aria-label': tip,
+      class: 'week-block ' + agClass(b.agent) + (seg.lanes >= 3 ? ' narrow' : ''), type: 'button', title: tip, 'aria-label': tip,
       style: {
         top: (seg.start / 60 * HOUR_PX) + 'px',
         height: Math.max(MIN_BLOCK_PX, (seg.end - seg.start) / 60 * HOUR_PX - 2) + 'px',
@@ -1442,6 +1570,7 @@
 
   function loadJournal(force) {
     if (!$('#j-date').value) $('#j-date').value = state.date;
+    writePageURL(false);
     var path = '/journal' + qs(journalParams());
     var seq = ++state.journalSeq;
     function apply(r) { if (seq === state.journalSeq) renderJournal(r); }
@@ -1456,7 +1585,7 @@
       force: force === true,
       onRefresh: function (fresh) { if (state.tab === 'journal') apply(fresh); }
     }).then(apply).catch(function (err) {
-      if (seq === state.journalSeq) clear($('#journal-timeline')).appendChild(empty('일지를 불러오지 못했습니다: ' + err.message));
+      if (seq === state.journalSeq && !isAuthError(err)) clear($('#journal-timeline')).appendChild(errorBox('일지를 불러오지 못했습니다: ' + err.message, function () { loadJournal(true); }));
     });
   }
 
@@ -1514,7 +1643,12 @@
     });
 
     var timeline = clear($('#journal-timeline'));
-    if (!blocks.length) timeline.appendChild(empty('해당 날짜의 일지가 없습니다.'));
+    if (!blocks.length) {
+      var filtered = journalParams().q || journalParams().collector || journalParams().agent || outcomeFilter;
+      timeline.appendChild(filtered
+        ? h('div', { class: 'empty' }, h('p', null, '이 날짜에 조건에 맞는 일지가 없습니다.'), h('button', { class: 'btn btn-sm', type: 'button', onclick: resetFilters }, '필터 초기화'))
+        : emptyDay(dayLabel(state.date) + '에는 기록된 작업이 없습니다.', state.date, jumpJournal));
+    }
     PERIODS.forEach(function (p) {
       var items = blocks.filter(function (b) { return periodOf(b.start_ts) === p.id; });
       if (!items.length) return;
@@ -1523,6 +1657,11 @@
         items.map(journalCard)));
     });
 
+    if (state.pendingBlock) {
+      var want = state.pendingBlock;
+      state.pendingBlock = '';
+      if (state.blockIndex[want]) openBlock(want);
+    }
     var strip = clear($('#journal-infra'));
     if (!infra.length) strip.appendChild(h('span', { class: 'body-sm muted' }, '데이터 없음'));
     infra.forEach(function (m) {
@@ -1604,7 +1743,7 @@
       var ext = params.format === 'csv' ? 'csv' : 'xlsx';
       var fallback = params.date
         ? 'agentlog-' + params.date + '.' + ext
-        : 'agentlog-' + (params.from || todayISO()) + '-' + (params.to || todayISO()) + '.' + ext;
+        : 'agentlog-' + (params.from === 'all' ? 'all' : (params.from || todayISO())) + '-' + (params.to || todayISO()) + '.' + ext;
       var filename = parseContentDispositionFilename(res.headers.get('Content-Disposition')) || fallback;
       return res.blob().then(function (blob) {
         saveBlob(blob, filename);
@@ -1634,10 +1773,18 @@
       to = monthEnd(from);
     } else if (preset === '30d') from = shiftISO(today, -29);
     else if (preset === '90d') from = shiftISO(today, -89);
-    $('#exp-from').value = from;
+    state.exportAll = preset === 'all';
+    $('#exp-from').value = state.exportAll ? '' : from;
     $('#exp-to').value = to;
     markPreset(preset);
     updateExportRangeInfo();
+    if (state.exportAll) {
+      // Show the real first day once known; the request still says from=all.
+      ensureActiveDays().then(function (days) {
+        var first = Object.keys(days || {}).sort()[0];
+        if (state.exportAll && first) { $('#exp-from').value = first; updateExportRangeInfo(); }
+      });
+    }
   }
   function markPreset(preset) {
     $all('#exp-presets .exp-preset').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.preset === preset)); });
@@ -1650,8 +1797,12 @@
     var err = $('#exp-error');
     err.hidden = true;
     function fail(msg) { err.textContent = msg; err.hidden = false; return false; }
+    if (state.exportAll) {
+      info.textContent = '선택 기간: 전체 (' + (from ? from + ' 기록 시작일부터 ' : '첫 기록부터 ') + (to || todayISO()) + '까지)';
+      return true;
+    }
     if (!from || !to) {
-      info.textContent = '시작일과 종료일을 선택하세요 (최대 366일).';
+      info.textContent = '시작일과 종료일을 선택하세요.';
       return false;
     }
     var diff = isoDiffDays(from, to);
@@ -1659,8 +1810,7 @@
       info.textContent = '선택 기간: ' + from + ' ~ ' + to;
       return fail('종료일은 시작일과 같거나 이후여야 합니다.');
     }
-    info.textContent = '선택 기간: ' + from + ' ~ ' + to + ' (' + (diff + 1) + '일 · 최대 366일)';
-    if (diff + 1 > 366) return fail('한 번에 최대 366일까지만 추출할 수 있습니다.');
+    info.textContent = '선택 기간: ' + from + ' ~ ' + to + ' (' + (diff + 1) + '일)';
     return true;
   }
 
@@ -1670,6 +1820,8 @@
     $('#exp-project').value = prefill.project || '';
     $('#exp-q').value = prefill.q || '';
     $('#exp-agent').value = prefill.agent || '';
+    if (prefill.from === 'all') prefill.preset = 'all';
+    state.exportAll = false;
     if (prefill.preset) {
       applyExportPreset(prefill.preset);
     } else {
@@ -1725,7 +1877,7 @@
       return;
     }
     var base = {
-      from: $('#exp-from').value,
+      from: state.exportAll ? 'all' : $('#exp-from').value,
       to: $('#exp-to').value,
       collector: $('#exp-collector').value,
       agent: $('#exp-agent').value,
@@ -1808,17 +1960,22 @@
   }
 
   // ---------------------------------------------------------------- timeline (Gantt)
-  var GANTT_MIN_TRACK = { day: 960, week: 1050, month: 1120 };
+  var GANTT_MIN_TRACK = { day: 960, week: 1050, month: 1120, all: 1400 };
   var GANTT_LANE_PX = 36; // 32px bar + 4px gap
   var GANTT_MIN_BAR_PX = 10;
 
   function tlRange() {
+    if (state.tlRange === 'all') {
+      var d = state.tlData;
+      return { from: d && d.from_ts ? dayOf(d.from_ts) : 'all', to: todayISO() };
+    }
     if (state.tlRange === 'month') return { from: monthStart(state.date), to: monthEnd(state.date) };
     if (state.tlRange === 'week') { var from = weekStart(state.date); return { from: from, to: shiftISO(from, 6) }; }
     return { from: state.date, to: state.date };
   }
 
   function loadTimeline(force) {
+    writePageURL(false);
     var range = tlRange();
     var params = {
       collector: $('#tl-collector').value,
@@ -1827,13 +1984,14 @@
       merge_projects: String(!$('#tl-split').checked)
     };
     if (state.tlRange === 'day') params.date = range.from;
+    else if (state.tlRange === 'all') params.days = 'all';
     else { params.from = range.from; params.to = range.to; }
     return loadView({
-      tab: 'timeline', seqKey: 'tlSeq', dataKey: 'tlData', rangeKey: state.tlRange + ':' + range.from,
+      tab: 'timeline', seqKey: 'tlSeq', dataKey: 'tlData', rangeKey: state.tlRange + ':' + (state.tlRange === 'all' ? '' : range.from),
       path: '/views/timeline' + qs(params), root: $('#timeline-gantt'), force: force, render: renderTimeline,
       fail: function (e) {
         clear($('#tl-kpis'));
-        clear($('#timeline-gantt')).appendChild(empty('타임라인을 불러오지 못했습니다: ' + e.message));
+        clear($('#timeline-gantt')).appendChild(errorBox('타임라인을 불러오지 못했습니다: ' + e.message, function () { loadTimeline(true); }));
       }
     });
   }
@@ -1869,10 +2027,14 @@
     var infra = state.tlMode === 'infra';
     var lanes = infra ? infraLanes : projectLanes;
     if (infra && $('#tl-active-only').checked) lanes = lanes.filter(function (l) { return l.block_count > 0; });
+    if (state.tab === 'timeline') renderHeader();
     if (!lanes.length) {
-      box.appendChild(empty(infra ? '표시할 기기가 없습니다.' : '이 기간의 프로젝트 기록이 없습니다.'));
+      box.appendChild(infra ? empty('표시할 기기가 없습니다.') : state.tlRange === 'day'
+        ? emptyDay(dayLabel(state.date) + '에는 프로젝트 기록이 없습니다.', state.date, jumpTimeline)
+        : empty('이 기간의 프로젝트 기록이 없습니다.'));
       return;
     }
+    if (!blocks.length && state.tlRange === 'day') box.appendChild(emptyDay(dayLabel(state.date) + '에는 기록된 작업이 없습니다.', state.date, jumpTimeline));
     if (infra && state.tlColor === 'project') {
       legend.hidden = false;
       uniq(blocks.map(function (b) { return projectName(b.project); })).sort().forEach(function (name) {
@@ -1920,6 +2082,21 @@
         labels.push(h('span', { class: 'gantt-tick' + (hr === 0 ? ' first' : hr === 24 ? ' last' : ''), style: { left: at(hr / 24) } }, pad2(hr) + ':00'));
         line(hr / 24);
       }
+    } else if (state.tlRange === 'all') {
+      var first = dayOf(geo.from), lastDay = dayOf(geo.to - 1);
+      var totalDays = isoDiffDays(first, lastDay) + 1;
+      var stepMonths = totalDays > 900 ? 6 : totalDays > 400 ? 3 : 1;
+      var lastOff = -1;
+      for (var m = monthStart(first); m <= lastDay; m = shiftMonth(m, stepMonths)) {
+        var off = Math.max(0, isoDiffDays(first, m)) / totalDays;
+        if (lastOff >= 0 && off - lastOff < 0.06) { labels.pop(); }
+        lastOff = off;
+        labels.push(h('button', {
+          class: 'gantt-day', type: 'button', title: monthLabel(m) + ' 월간 보기',
+          style: { left: at(off) }, onclick: openGanttMonth(m < first ? first : m)
+        }, labels.length && m.slice(5, 7) !== '01' ? Number(m.slice(5, 7)) + '월' : m.slice(0, 4) + '.' + m.slice(5, 7)));
+        line(off);
+      }
     } else {
       var range = tlRange();
       var days = isoDiffDays(range.from, range.to) + 1;
@@ -1944,8 +2121,11 @@
     }
     return { labels: labels, grid: grid };
   }
+  function openGanttMonth(iso) {
+    return function () { selectDate(iso); state.tlRange = 'month'; navStep(); loadTab('timeline'); };
+  }
   function openGanttDay(iso) {
-    return function () { selectDate(iso); state.tlRange = 'day'; loadTab('timeline'); };
+    return function () { selectDate(iso); state.tlRange = 'day'; navStep(); loadTab('timeline'); };
   }
 
   /** Greedy sub-track assignment so parallel blocks never overlap. */
@@ -2041,7 +2221,8 @@
     state.projMerge = !$('#tl-split').checked;
     // Show a period that contains the timeline date.
     var back = isoDiffDays(state.date, todayISO());
-    state.projOffset = back > 0 ? -Math.floor(back / state.projDays) : 0;
+    state.projOffset = back > 0 && !isAll(state.projDays) ? -Math.floor(back / state.projDays) : 0;
+    if (state.tlRange === 'all') state.projDays = 'all';
     $('#proj-collector').value = $('#tl-collector').value;
     $('#proj-agent').value = $('#tl-agent').value;
     $('#proj-q').value = '';
@@ -2050,11 +2231,16 @@
 
   // ---------------------------------------------------------------- project & folder explorer
   function projRange() {
+    if (isAll(state.projDays)) {
+      var d = state.projData;
+      return { from: d && d.from_ts ? dayOf(d.from_ts) : 'all', to: todayISO() };
+    }
     var to = shiftISO(todayISO(), state.projOffset * state.projDays);
     return { from: shiftISO(to, -(state.projDays - 1)), to: to };
   }
 
   function loadProjects(force) {
+    writePageURL(false);
     var range = projRange();
     var params = {
       collector: $('#proj-collector').value,
@@ -2063,21 +2249,28 @@
       project: state.projFilter,
       merge_projects: String(state.projMerge)
     };
-    if (state.projOffset) { params.from = range.from; params.to = range.to; }
+    if (isAll(state.projDays)) params.days = 'all';
+    else if (state.projOffset) { params.from = range.from; params.to = range.to; }
     else if (state.projDays === 1) params.date = range.to;
     else params.days = state.projDays;
     return loadView({
-      tab: 'projects', seqKey: 'projSeq', dataKey: 'projData', rangeKey: range.from + ':' + range.to + ':' + state.projMerge,
+      tab: 'projects', seqKey: 'projSeq', dataKey: 'projData', rangeKey: (isAll(state.projDays) ? 'all' : range.from + ':' + range.to) + ':' + state.projMerge,
       path: '/views/projects' + qs(params), root: $('#proj-page'), force: force, render: renderProjectsExplorer,
       fail: function (e) {
         clear($('#proj-kpis'));
         clear($('#folder-tree'));
         clear($('#project-blocks'));
-        clear($('#project-list')).appendChild(empty('프로젝트를 불러오지 못했습니다: ' + e.message));
+        clear($('#project-list')).appendChild(errorBox('프로젝트를 불러오지 못했습니다: ' + e.message, function () { loadProjects(true); }));
       }
     });
   }
 
+  function setProjSpan(span) {
+    state.projDays = span === 'all' ? 'all' : Number(span);
+    state.projOffset = 0;
+    navStep();
+    loadTab('projects');
+  }
   function projectList() { return asArray(state.projData && state.projData.projects); }
   function selectedProject() {
     return projectList().filter(function (p) { return p.key === state.projSel; })[0] || null;
@@ -2137,7 +2330,9 @@
     var all = asArray(state.projData && state.projData.folder_tree);
     var p = selectedProject();
     if (!p) return all;
-    var scoped = scopeTree(all, asArray(p.blocks));
+    // 긴 기간에서는 서버가 블록을 최근 것만 보내므로, 그때는 서버가 전체로 집계한 상위 폴더를 쓴다.
+    var complete = asArray(p.blocks).length >= (p.block_count || 0);
+    var scoped = complete ? scopeTree(all, asArray(p.blocks)) : [];
     if (scoped.length) return scoped;
     return asArray(p.top_folders).map(function (f) {
       return Object.assign({ name: f.path, depth: 0, children: [] }, f);
@@ -2145,7 +2340,8 @@
   }
 
   function renderProjectsExplorer() {
-    $all('#proj-period button').forEach(function (b) { b.setAttribute('aria-pressed', String(Number(b.dataset.span) === state.projDays)); });
+    $all('#proj-period button').forEach(function (b) { b.setAttribute('aria-pressed', String(String(b.dataset.span) === String(state.projDays))); });
+    renderHeader();
     $all('#proj-merge button').forEach(function (b) { b.setAttribute('aria-pressed', String((b.dataset.merge === 'true') === state.projMerge)); });
     var chip = $('#proj-filter-chip');
     chip.hidden = !state.projFilter;
@@ -2206,7 +2402,10 @@
   function renderProjectCards() {
     var box = clear($('#project-list'));
     var projects = projectList();
-    if (!projects.length) box.appendChild(empty('조건에 맞는 프로젝트가 없습니다.'));
+    if (!projects.length) {
+      box.appendChild(h('div', { class: 'empty' }, h('p', null, '이 기간에 조건에 맞는 프로젝트가 없습니다.'),
+        isAll(state.projDays) ? null : h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { setProjSpan('all'); } }, '전체 기간으로 보기')));
+    }
     projects.forEach(function (p) { box.appendChild(projectCard(p)); });
   }
 
@@ -2314,7 +2513,7 @@
       box.appendChild(h('button', { class: 'rail-card', type: 'button', 'data-focus': 'block:' + b.block_id, onclick: function () { openBlock(b.block_id); } },
         h('span', { class: 'row between wrap gap-sm' },
           h('span', { class: 'row wrap gap-xs min0' }, agentBadge(b.agent), b.project ? h('span', { class: 'badge-mono', title: b.project }, b.project) : null, infraPill(b)),
-          mono(fmtRange(b.start_ts, b.end_ts))),
+          mono(fmtSpan(b.start_ts, b.end_ts))),
         h('span', { class: 'label-md', title: b.title || '' }, b.title || projectName(b.project)),
         mono(activityBits(b, { project: false }))));
     });
@@ -2323,19 +2522,21 @@
   // ---------------------------------------------------------------- BI
   function logsVisible() { return !$('#analytics-logs').hidden; }
   function metricRange() {
+    if (isAll(state.metricDays)) return { from: 'all', to: todayISO() };
     var to = shiftISO(todayISO(), state.metricOffset * state.metricDays);
     return { from: shiftISO(to, -(state.metricDays - 1)), to: to };
   }
 
   function loadMetrics(force) {
+    writePageURL(false);
     var params = { days: state.metricDays, collector: $('#metric-collector').value, agent: $('#metric-agent').value };
-    if (state.metricOffset) {
+    if (state.metricOffset && !isAll(state.metricDays)) {
       var r = metricRange();
       delete params.days;
       params.from = r.from;
       params.to = r.to;
     }
-    $all('#metric-period button').forEach(function (b) { b.setAttribute('aria-pressed', String(Number(b.dataset.days) === state.metricDays)); });
+    $all('#metric-period button').forEach(function (b) { b.setAttribute('aria-pressed', String(String(b.dataset.days) === String(state.metricDays))); });
     var seq = ++state.metricSeq;
     var path = '/metrics' + qs(params);
     function apply(m) { if (seq === state.metricSeq) renderMetrics(m); }
@@ -2350,6 +2551,7 @@
 
   function renderMetrics(m) {
     m = state.metrics = m || {};
+    renderHeader();
     renderMetricKpis(m);
     renderTrend(m);
     renderAgentDaily(m);
@@ -2392,7 +2594,8 @@
       return cache > 0 ? cache : 0;
     }
     var max = Math.max.apply(null, [1].concat(days.map(function (x) { return (x.non_cache_tokens || 0) + trendCache(x); })));
-    $('#metric-trend-title').textContent = '일별 토큰 사용량 추이 (' + (state.metricOffset ? days.length + '일' : '최근 ' + state.metricDays + '일') + ')';
+    var unit = { week: '주별', month: '월별' }[m.bucket] || '일별';
+    $('#metric-trend-title').textContent = unit + ' 토큰 사용량 추이 (' + (isAll(state.metricDays) ? '전체 기간' : state.metricOffset ? days.length + '일' : '최근 ' + state.metricDays + '일') + ')';
     trend.classList.toggle('dense', days.length > 20);
     var every = Math.max(1, Math.ceil(days.length / 14));
     if (!days.length) trend.appendChild(empty('데이터 없음'));
@@ -2403,11 +2606,12 @@
         ? x.date + ' · 토큰 미집계 · ' + x.blocks + '블록'
         : x.date + ' · 일반 ' + fmtNum(x.non_cache_tokens) + ' · 캐시 ' + fmtNum(cache) + ' · 합계 ' + fmtNum(x.total_tokens);
       var showTick = (days.length - 1 - i) % every === 0;
+      if (m.bucket === 'week' || m.bucket === 'month') label = (m.bucket === 'week' ? x.date + ' 주' : x.date.slice(0, 7) + '월') + label.slice(x.date.length);
       trend.appendChild(h('button', { class: 'trend-item', type: 'button', title: label + ' · 일지로 이동', 'aria-label': label, onclick: function () { openJournal({ date: x.date }); } },
         h('div', { class: 'trend-bars' },
           h('div', { class: 'bar-normal', style: { height: ((x.non_cache_tokens || 0) / max * 100) + '%' } }),
           h('div', { class: 'bar-cache', style: { height: (cache / max * 100) + '%' } })),
-        h('small', null, showTick ? (every > 1 ? x.date.slice(5).replace('-', '/') : x.date.slice(8)) : '')));
+        h('small', null, showTick ? (m.bucket === 'month' ? x.date.slice(2, 7).replace('-', '.') : every > 1 || m.bucket === 'week' ? x.date.slice(5).replace('-', '/') : x.date.slice(8)) : '')));
     });
   }
 
@@ -2508,7 +2712,9 @@
       ids.forEach(function (a) { s += (d.by_agent && d.by_agent[a]) || 0; });
       if (s > max) max = s;
     });
-    days.forEach(function (d) {
+    box.classList.toggle('dense', days.length > 20);
+    var every = Math.max(1, Math.ceil(days.length / 14));
+    days.forEach(function (d, i) {
       var sumTokens = 0;
       var bars = ids.map(function (a) {
         var v = (d.by_agent && d.by_agent[a]) || 0;
@@ -2518,7 +2724,7 @@
       var label = d.date + (sumTokens ? ' · ' + fmtNum(sumTokens) : ' · 토큰 미집계');
       box.appendChild(h('button', { class: 'trend-item', type: 'button', title: label + ' · 일지', onclick: function () { openJournal({ date: d.date }); } },
         h('div', { class: 'trend-bars' }, bars),
-        h('small', null, d.date.slice(8))));
+        h('small', null, (days.length - 1 - i) % every === 0 ? (m.bucket === 'month' ? d.date.slice(2, 7).replace('-', '.') : every > 1 || m.bucket === 'week' ? d.date.slice(5).replace('-', '/') : d.date.slice(8)) : '')));
     });
   }
   function renderProjectCompare(m) {
@@ -2582,6 +2788,18 @@
           return h('li', null, h('button', { class: 'btn btn-xs', type: 'button', onclick: function () { openBlock(id); } }, id));
         })) : null));
     });
+  }
+  function showAnalyticsPanel(panel, quiet) {
+    var logs = panel === 'logs';
+    $all('.analytics-tab').forEach(function (x) { x.setAttribute('aria-pressed', String((x.dataset.panel === 'logs') === logs)); });
+    $('#analytics-bi').hidden = logs;
+    $('#analytics-logs').hidden = !logs;
+    // Period and metric filters do not apply to the server log.
+    ['#metric-period', '#metric-collector', '#metric-agent'].forEach(function (sel) { $(sel).hidden = logs; });
+    clearInterval(state.logTimer);
+    if (quiet) return;
+    if (logs) loadLogs();
+    else loadMetrics();
   }
   function openJournal(opts) {
     opts = opts || {};
@@ -2781,6 +2999,19 @@
             } }, '승인'),
             deleteBtn(c))));
       });
+    }
+
+    var alerts = $('#fleet-alerts');
+    var old = document.getElementById('pending-jump'); // created below, not in the markup
+    if (old) old.remove();
+    if (pending.length && alerts) {
+      alerts.hidden = false;
+      alerts.insertBefore(h('button', { id: 'pending-jump', class: 'alert-banner alert-action', type: 'button', onclick: function () {
+        var target = $('#pending-list');
+        target.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' });
+        var first = $('input', target);
+        if (first) first.focus({ preventScroll: true });
+      } }, icon('pending'), '승인 대기 ' + pending.length + '대 — 눌러서 이름·색상을 정하고 승인하세요'), alerts.firstChild);
     }
 
     var dl = $('#device-list');
@@ -3072,6 +3303,36 @@
     else if (act === 'open-export-bi') exportCurrent('analytics');
   }
 
+  function on(sel, ev, fn) { var el = $(sel); if (el) el.addEventListener(ev, fn); }
+
+  /** Single-key shortcuts outside text fields and dialogs. */
+  function shortcut(e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    var t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+    var dialogOpen = ['login-modal', 'export-modal', 'block-modal', 'drawer'].some(function (id) { return !$('#' + id).hidden; });
+    if (dialogOpen) return;
+    var k = e.key;
+    if (k === 'ArrowLeft' || k === 'ArrowRight') {
+      if (t && t.closest && t.closest('.segmented, .week-scroll, .gantt, .activity-strip, .scroll-x')) return;
+      e.preventDefault();
+      movePeriod(k === 'ArrowLeft' ? -1 : 1);
+    } else if (k === 't' || k === 'T') {
+      if (!$('#nav-today').hidden) { e.preventDefault(); goToday(); }
+    } else if (k === '/') {
+      e.preventDefault();
+      $('#global-q').focus();
+      $('#global-q').select();
+    } else if (/^[1-7]$/.test(k)) {
+      e.preventDefault();
+      setTab(TABS[Number(k) - 1], true);
+    } else if (k === 'r' || k === 'R') {
+      e.preventDefault();
+      refreshCurrent();
+      toast('새로고침했습니다');
+    }
+  }
+
   function wire() {
     $all('.nav-item').forEach(function (a) {
       a.addEventListener('click', function (e) {
@@ -3080,7 +3341,12 @@
         setTab(a.dataset.tab, true);
       });
     });
-    window.addEventListener('popstate', function () { setTab(tabFromLocation(), false); });
+    window.addEventListener('popstate', function () {
+      // Back/Forward restore the period, view and filters stored in the URL.
+      try { state.pendingQuery = new URLSearchParams(location.search); } catch (e) { state.pendingQuery = null; }
+      closeOverlay('block-modal'); closeOverlay('drawer'); closeOverlay('export-modal');
+      setTab(tabFromLocation(), false);
+    });
     $('#mobile-menu').addEventListener('click', openSidebar);
     $('#sidebar-backdrop').addEventListener('click', closeSidebar);
     $('#theme-toggle-btn').addEventListener('click', toggleTheme);
@@ -3092,6 +3358,11 @@
     $('#nav-next').addEventListener('click', function () { movePeriod(1); });
     $('#nav-today').addEventListener('click', goToday);
     $all('#view-switcher button').forEach(function (b) { b.addEventListener('click', function () { switchView(b.dataset.view); }); });
+    on('#global-q', 'keydown', searchKeys);
+    on('#global-results', 'keydown', searchKeys);
+    document.addEventListener('click', function (e) {
+      if (!e.target.closest('.global-search')) closeSearch();
+    });
     $('#mini-prev').addEventListener('click', function () { state.miniMonth = shiftMonth(state.miniMonth + '-01', -1).slice(0, 7); renderMiniCalendar(); });
     $('#mini-next').addEventListener('click', function () { state.miniMonth = shiftMonth(state.miniMonth + '-01', 1).slice(0, 7); renderMiniCalendar(); });
 
@@ -3100,11 +3371,14 @@
       if (c) closeOverlay(c.getAttribute('data-close'));
       var a = e.target.closest('[data-action]');
       if (a) onAction(a.getAttribute('data-action'), a);
+      // Dropdown menus close after a choice or a click elsewhere.
+      $all('details.menu[open]').forEach(function (d) { if (a || !d.contains(e.target)) d.open = false; });
     });
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') { closeOverlay('export-modal'); closeOverlay('block-modal'); closeOverlay('drawer'); closeSidebar(); }
+      if (e.key === 'Escape') { closeSearch(); closeOverlay('export-modal'); closeOverlay('block-modal'); closeOverlay('drawer'); closeSidebar(); }
       else if (e.key === 'Tab') trapFocus(e);
       else if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.code === 'KeyL' || String(e.key).toLowerCase() === 'l')) { e.preventDefault(); toggleTheme(); }
+      else shortcut(e);
     });
 
     // Calendar filters.
@@ -3130,15 +3404,15 @@
 
     // Timeline (Gantt).
     $all('#tl-range-switcher button').forEach(function (b) {
-      b.addEventListener('click', function () { state.tlRange = b.dataset.range; loadTab('timeline'); });
+      b.addEventListener('click', function () { state.tlRange = b.dataset.range; navStep(); loadTab('timeline'); });
     });
     $all('#tl-mode button').forEach(function (b) {
-      b.addEventListener('click', function () { state.tlMode = b.dataset.tlMode; renderHeader(); renderTimeline(); });
+      b.addEventListener('click', function () { state.tlMode = b.dataset.tlMode; savePrefs(); writePageURL(false); renderHeader(); renderTimeline(); });
     });
     $all('#tl-color button').forEach(function (b) {
-      b.addEventListener('click', function () { state.tlColor = b.dataset.color; renderTimeline(); });
+      b.addEventListener('click', function () { state.tlColor = b.dataset.color; savePrefs(); writePageURL(false); renderTimeline(); });
     });
-    $('#tl-active-only').addEventListener('change', renderTimeline);
+    $('#tl-active-only').addEventListener('change', function () { writePageURL(false); renderTimeline(); });
     $('#tl-split').addEventListener('change', function () { loadTimeline(); });
     $('#tl-collector').addEventListener('change', function () { loadTimeline(); });
     $('#tl-agent').addEventListener('change', function () { loadTimeline(); });
@@ -3146,16 +3420,13 @@
 
     // Project & folder explorer.
     $all('#proj-period button').forEach(function (b) {
-      b.addEventListener('click', function () {
-        state.projDays = Number(b.dataset.span);
-        state.projOffset = 0;
-        loadTab('projects');
-      });
+      b.addEventListener('click', function () { setProjSpan(b.dataset.span); });
     });
     $all('#proj-merge button').forEach(function (b) {
       b.addEventListener('click', function () {
         state.projMerge = b.dataset.merge === 'true';
         state.projSel = '';
+        savePrefs();
         loadProjects();
       });
     });
@@ -3172,22 +3443,14 @@
 
     // Analytics.
     $all('.analytics-tab').forEach(function (b) {
-      b.addEventListener('click', function () {
-        var logs = b.dataset.panel === 'logs';
-        $all('.analytics-tab').forEach(function (x) { x.setAttribute('aria-pressed', String(x === b)); });
-        $('#analytics-bi').hidden = logs;
-        $('#analytics-logs').hidden = !logs;
-        // Period and metric filters do not apply to the server log.
-        ['#metric-period', '#metric-collector', '#metric-agent'].forEach(function (sel) { $(sel).hidden = logs; });
-        clearInterval(state.logTimer);
-        if (logs) loadLogs();
-        else loadMetrics();
-      });
+      b.addEventListener('click', function () { showAnalyticsPanel(b.dataset.panel); navStep(); });
     });
     $all('#metric-period button').forEach(function (b) {
       b.addEventListener('click', function () {
-        state.metricDays = Number(b.dataset.days);
+        state.metricDays = b.dataset.days === 'all' ? 'all' : Number(b.dataset.days);
         state.metricOffset = 0;
+        savePrefs();
+        navStep();
         renderHeader();
         loadMetrics();
       });
@@ -3206,7 +3469,7 @@
     // Export modal.
     $all('#exp-presets .exp-preset').forEach(function (b) { b.addEventListener('click', function () { applyExportPreset(b.dataset.preset); }); });
     ['#exp-from', '#exp-to'].forEach(function (sel) {
-      $(sel).addEventListener('change', function () { markPreset(''); updateExportRangeInfo(); });
+      $(sel).addEventListener('change', function () { state.exportAll = false; markPreset(''); updateExportRangeInfo(); });
     });
     $('#exp-btn-xlsx').addEventListener('click', function (e) { submitExportModal('xlsx', e.currentTarget); });
     $('#exp-btn-csv').addEventListener('click', function (e) { submitExportModal('csv', e.currentTarget); });
@@ -3214,7 +3477,6 @@
     $('#pair-form').addEventListener('submit', issuePairCode);
     $('#settings-form').addEventListener('submit', saveSettings);
     $('#password-form').addEventListener('submit', changePassword);
-    function on(sel, ev, fn) { var el = $(sel); if (el) el.addEventListener(ev, fn); }
     on('#global-q', 'input', function () { debounced(runGlobalSearch, 300); });
     on('#copy-link', 'click', copyShareLink);
     on('#llm-test', 'click', function (e) { e.preventDefault(); testLLM(); });
@@ -3240,14 +3502,17 @@
   }
 
   function pageFields(tab) {
-    function val(sel) { var el = $(sel); return el ? String(el.value || '').trim() : ''; }
+    function val(sel) { var el = $(sel); return el ? String(el.value || el.dataset.want || '').trim() : ''; }
+    function checked(sel) { var el = $(sel); return el && el.checked ? '1' : ''; }
     var fields = {};
-    if (state.date && tab !== 'analytics' && tab !== 'devices' && tab !== 'settings') fields.date = state.date;
+    if (state.date && (tab === 'calendar' || tab === 'journal' || tab === 'timeline')) fields.date = state.date;
     if (tab === 'calendar') {
       fields.cal = state.calView || 'month';
       fields.collector = val('#cal-collector');
       fields.project = val('#cal-project');
-      fields.gap = val('#cal-gap');
+      var defGap = String(Math.min(60, Math.max(5, (state.settings && state.settings.idle_gap_minutes) || 15)));
+      fields.gap = val('#cal-gap') === defGap ? '' : val('#cal-gap');
+      fields.hide = Object.keys(state.agentsOff).filter(function (k) { return state.agentsOff[k]; }).join(',');
     } else if (tab === 'journal') {
       fields.collector = val('#j-collector');
       fields.agent = val('#j-agent');
@@ -3255,18 +3520,26 @@
       fields.outcome = val('#j-outcome');
     } else if (tab === 'timeline') {
       fields.range = state.tlRange || 'day';
+      if (fields.range === 'all') delete fields.date;
       fields.mode = state.tlMode || 'infra';
+      fields.color = state.tlColor === 'project' ? 'project' : '';
+      fields.active = checked('#tl-active-only');
+      fields.split = checked('#tl-split');
       fields.collector = val('#tl-collector');
       fields.agent = val('#tl-agent');
       fields.q = val('#tl-q');
     } else if (tab === 'projects') {
       fields.days = String(state.projDays || 30);
+      fields.off = state.projOffset && !isAll(state.projDays) ? String(state.projOffset) : '';
+      fields.merge = state.projMerge ? '' : 'split';
       fields.project = state.projFilter || '';
       fields.collector = val('#proj-collector');
       fields.agent = val('#proj-agent');
       fields.q = val('#proj-q');
     } else if (tab === 'analytics') {
+      fields.panel = logsVisible() ? 'logs' : '';
       fields.days = String(state.metricDays || 14);
+      fields.off = state.metricOffset && !isAll(state.metricDays) ? String(state.metricOffset) : '';
       fields.collector = val('#metric-collector');
       fields.agent = val('#metric-agent');
     }
@@ -3274,11 +3547,11 @@
   }
   function sharePath(tab, fields) {
     var keep = {
-      calendar: ['date', 'cal', 'collector', 'project', 'gap'],
+      calendar: ['date', 'cal', 'collector', 'project', 'gap', 'hide'],
       journal: ['date', 'collector', 'agent', 'q', 'outcome'],
-      timeline: ['date', 'range', 'mode', 'collector', 'agent', 'q'],
-      projects: ['date', 'days', 'project', 'collector', 'agent', 'q'],
-      analytics: ['days', 'collector', 'agent']
+      timeline: ['date', 'range', 'mode', 'color', 'active', 'split', 'collector', 'agent', 'q'],
+      projects: ['days', 'off', 'merge', 'project', 'collector', 'agent', 'q'],
+      analytics: ['panel', 'days', 'off', 'collector', 'agent']
     };
     var parts = [];
     (keep[tab] || []).forEach(function (k) {
@@ -3287,9 +3560,11 @@
     return '/' + tab + (parts.length ? '?' + parts.join('&') : '');
   }
   function writePageURL(push) {
-    if (globalThis.__AGENTLOG_TEST__) return;
+    if (globalThis.__AGENTLOG_TEST__ || state.pendingQuery) return;
+    renderFilterBanner();
     var path = sharePath(state.tab, pageFields(state.tab));
     if (location.pathname + location.search === path) return;
+    if (state.navPush) { push = true; state.navPush = false; }
     history[push ? 'pushState' : 'replaceState']({ tab: state.tab }, '', path);
   }
   function applyPendingQuery() {
@@ -3297,32 +3572,54 @@
     if (!q) return;
     state.pendingQuery = null;
     var tab = state.tab;
-    if (q.get('date')) selectDate(q.get('date'));
-    function set(sel, key) { var el = $(sel); if (el && q.get(key) != null) el.value = q.get(key); }
+    if (q.get('date') && parseISO(q.get('date'))) selectDate(q.get('date'));
+    /** Selects keep the wanted value until their options (collectors) arrive. */
+    function set(sel, key) {
+      var el = $(sel);
+      if (!el) return;
+      var v = q.get(key) || '';
+      el.value = v;
+      if (el.tagName === 'SELECT') {
+        if (el.value !== v) el.dataset.want = v; else delete el.dataset.want;
+      }
+    }
+    function check(sel, key) { var el = $(sel); if (el) el.checked = q.get(key) === '1'; }
+    function span(v, def) { return v === 'all' ? 'all' : validSpan(v) ? Number(v) : def; }
+    function offset(v) { var n = parseInt(v, 10); return isFinite(n) && n < 0 ? n : 0; }
     if (tab === 'calendar') {
-      if (q.get('cal')) state.calView = q.get('cal');
+      if (q.get('cal') === 'week' || q.get('cal') === 'month') state.calView = q.get('cal');
       set('#cal-collector', 'collector');
       set('#cal-project', 'project');
-      set('#cal-gap', 'gap');
+      if (q.get('gap')) { $('#cal-gap').value = q.get('gap'); $('#cal-gap-out').textContent = $('#cal-gap').value + '분'; }
+      state.agentsOff = {};
+      String(q.get('hide') || '').split(',').forEach(function (id) { if (id) state.agentsOff[id] = true; });
+      syncAgentFilter();
     } else if (tab === 'journal') {
       set('#j-collector', 'collector');
       set('#j-agent', 'agent');
       set('#j-q', 'q');
       set('#j-outcome', 'outcome');
     } else if (tab === 'timeline') {
-      if (q.get('range')) state.tlRange = q.get('range');
-      if (q.get('mode')) state.tlMode = q.get('mode');
+      if (['day', 'week', 'month', 'all'].indexOf(q.get('range')) >= 0) state.tlRange = q.get('range');
+      if (q.get('mode') === 'infra' || q.get('mode') === 'project') state.tlMode = q.get('mode');
+      state.tlColor = q.get('color') === 'project' ? 'project' : 'agent';
+      check('#tl-active-only', 'active');
+      check('#tl-split', 'split');
       set('#tl-collector', 'collector');
       set('#tl-agent', 'agent');
       set('#tl-q', 'q');
     } else if (tab === 'projects') {
-      if (q.get('days')) state.projDays = Number(q.get('days')) || state.projDays;
-      if (q.get('project')) state.projFilter = q.get('project');
+      if (q.get('days')) state.projDays = span(q.get('days'), state.projDays);
+      state.projOffset = offset(q.get('off'));
+      state.projMerge = q.get('merge') !== 'split';
+      state.projFilter = q.get('project') || '';
       set('#proj-collector', 'collector');
       set('#proj-agent', 'agent');
       set('#proj-q', 'q');
     } else if (tab === 'analytics') {
-      if (q.get('days')) state.metricDays = Number(q.get('days')) || state.metricDays;
+      if (q.get('days') && q.get('days') !== '1') state.metricDays = span(q.get('days'), state.metricDays);
+      state.metricOffset = offset(q.get('off'));
+      showAnalyticsPanel(q.get('panel') === 'logs' ? 'logs' : 'bi', true);
       set('#metric-collector', 'collector');
       set('#metric-agent', 'agent');
     }
@@ -3336,7 +3633,7 @@
     if (tab === 'journal') {
       if ($('#j-q') && $('#j-q').value.trim()) add('검색 ' + $('#j-q').value.trim());
       if ($('#j-agent') && $('#j-agent').value) add('에이전트 ' + $('#j-agent').value);
-      if ($('#j-collector') && $('#j-collector').value) add('기기');
+      if ($('#j-collector') && $('#j-collector').value) add('기기 ' + $('#j-collector').selectedOptions[0].textContent);
       if ($('#j-outcome') && $('#j-outcome').value) add(OUTCOME_LABEL[$('#j-outcome').value] || $('#j-outcome').value);
     } else if (tab === 'timeline') {
       if ($('#tl-q') && $('#tl-q').value.trim()) add('검색 ' + $('#tl-q').value.trim());
@@ -3346,6 +3643,7 @@
       if ($('#proj-q') && $('#proj-q').value.trim()) add('검색 ' + $('#proj-q').value.trim());
     } else if (tab === 'calendar') {
       if ($('#cal-project') && $('#cal-project').value.trim()) add('프로젝트 ' + $('#cal-project').value.trim());
+      if ($('#cal-collector') && $('#cal-collector').value) add('기기 ' + $('#cal-collector').selectedOptions[0].textContent);
       Object.keys(state.agentsOff).forEach(function (id) { if (state.agentsOff[id]) add(famLabel(id) + ' 숨김'); });
     } else if (tab === 'analytics') {
       if ($('#metric-agent') && $('#metric-agent').value) add('에이전트 ' + $('#metric-agent').value);
@@ -3374,20 +3672,50 @@
     var box = $('#global-results');
     if (!input || !box) return;
     var q = input.value.trim();
-    if (!q) { box.hidden = true; clear(box); return; }
-    api('GET', '/search' + qs({ q: q, days: 90 })).then(function (r) {
+    if (!q) { closeSearch(); return; }
+    var seq = state.searchSeq = (state.searchSeq || 0) + 1;
+    clear(box).appendChild(h('p', { class: 'body-sm muted', role: 'status' }, '전체 기간에서 검색 중…'));
+    box.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+    api('GET', '/search' + qs({ q: q, days: 'all' })).then(function (r) {
+      if (seq !== state.searchSeq) return;
       clear(box);
       var hits = asArray(r && r.hits);
-      if (!hits.length) box.appendChild(h('p', { class: 'body-sm muted' }, '결과 없음'));
+      if (!hits.length) box.appendChild(h('p', { class: 'body-sm muted' }, '‘' + q + '’ 결과 없음'));
+      else box.appendChild(h('p', { class: 'body-sm muted search-meta' }, '최근 ' + hits.length + '건 · ↑↓ 이동 · Enter 열기 · Esc 닫기'));
       hits.forEach(function (hit) {
-        box.appendChild(h('button', { class: 'search-hit', type: 'button', onclick: function () {
-          box.hidden = true;
-          openJournal({ date: hit.start_ts ? dayOf(hit.start_ts) : state.date, q: '', agent: hit.agent || '' });
-          openBlock(hit.block_id);
-        } }, (hit.project || '(미지정)') + ' · ' + (hit.title || '제목 없음')));
+        var day = hit.start_ts ? dayOf(hit.start_ts) : state.date;
+        box.appendChild(h('button', { class: 'search-hit', type: 'button', role: 'option', onclick: function () {
+          closeSearch();
+          openJournal({ date: day, q: '', agent: '' });
+          state.pendingBlock = hit.block_id;
+        } },
+          h('span', { class: 'row gap-xs min0' }, h('span', { class: 'dot dot-sm ' + agClass(hit.agent), 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, hit.title || '제목 없음')),
+          h('span', { class: 'mono muted search-sub' }, [day.replace(/-/g, '.') + (hit.start_ts ? ' ' + fmtTime(hit.start_ts) : ''), agentLabel(hit.agent), hit.project || '(미지정)'].join(' · '))));
       });
-      box.hidden = false;
-    }).catch(function (e) { if (!isAuthError(e)) toast('검색 실패: ' + e.message, true); });
+    }).catch(function (e) {
+      if (seq !== state.searchSeq || isAuthError(e)) return;
+      clear(box).appendChild(errorBox('검색 실패: ' + e.message, runGlobalSearch));
+    });
+  }
+  function closeSearch() {
+    var box = $('#global-results');
+    if (!box) return;
+    box.hidden = true;
+    $('#global-q').setAttribute('aria-expanded', 'false');
+  }
+  function searchKeys(e) {
+    var box = $('#global-results');
+    var hits = $all('.search-hit', box);
+    var i = hits.indexOf(document.activeElement);
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSearch(); $('#global-q').focus(); }
+    else if (e.key === 'ArrowDown' && hits.length) { e.preventDefault(); hits[Math.min(hits.length - 1, i + 1)].focus(); }
+    else if (e.key === 'ArrowUp' && hits.length) { e.preventDefault(); if (i <= 0) $('#global-q').focus(); else hits[i - 1].focus(); }
+    else if (e.key === 'Enter' && e.target === $('#global-q')) {
+      e.preventDefault();
+      clearTimeout(debounceTimer);
+      if (hits.length && !box.hidden) hits[0].click(); else runGlobalSearch();
+    }
   }
   function copyShareLink() {
     writePageURL(false);
@@ -3429,6 +3757,7 @@
   }
 
   function boot() {
+    loadPrefs();
     try { state.pendingQuery = new URLSearchParams(location.search); } catch (e) { state.pendingQuery = null; }
     loadVersion();
     loadSettings().catch(function () {}).then(function () {
@@ -3484,7 +3813,12 @@
       projectName: projectName,
       deviceDisplayName: deviceDisplayName,
       sharePath: sharePath,
-      setCollectors: function (list) { state.collectors = list; }
+      setCollectors: function (list) { state.collectors = list; },
+      fmtSpan: fmtSpan,
+      nearestActiveDay: nearestActiveDay,
+      setActiveDays: function (map) { state.activeDays = map; },
+      validSpan: validSpan,
+      allRangeLabel: allRangeLabel
     };
   }
 })();

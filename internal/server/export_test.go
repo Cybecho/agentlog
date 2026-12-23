@@ -547,10 +547,11 @@ func TestExportHandler(t *testing.T) {
 		t.Errorf("unexpected default range Content-Disposition: %q", cd)
 	}
 
-	// 5. Exactly 366 days is allowed.
-	rec366 := callExport("/api/v1/export?from=2025-01-01&to=2026-01-01")
-	if rec366.Code != http.StatusOK {
-		t.Fatalf("366-day range should succeed, got %d: %s", rec366.Code, rec366.Body.String())
+	// 5. There is no maximum range: one year, multiple years and from=all succeed.
+	for _, u := range []string{"/api/v1/export?from=2025-01-01&to=2026-01-01", "/api/v1/export?from=2020-01-01&to=2026-12-10", "/api/v1/export?from=all"} {
+		if rec := callExport(u); rec.Code != http.StatusOK {
+			t.Fatalf("%s should succeed, got %d: %s", u, rec.Code, rec.Body.String())
+		}
 	}
 
 	// 6. Error cases -> 400.
@@ -561,7 +562,6 @@ func TestExportHandler(t *testing.T) {
 		{"unsupported format", "/api/v1/export?format=pdf"},
 		{"invalid date", "/api/v1/export?date=2026/12/10"},
 		{"from after to", "/api/v1/export?from=2026-12-10&to=2026-12-09"},
-		{"exceeds 366 days", "/api/v1/export?from=2025-01-01&to=2026-01-02"},
 		{"invalid idle_gap", "/api/v1/export?date=2026-12-10&idle_gap=0"},
 	}
 	for _, tc := range badCases {

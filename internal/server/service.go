@@ -29,7 +29,6 @@ const (
 	maxIngestSessions  = 5_000
 	maxIngestEvents    = 50_000
 	recentBlocksLimit  = 10
-	maxBlockRangeDays  = 93
 	defaultCollectorHx = "#6b7280"
 )
 
@@ -588,7 +587,11 @@ func (sv *service) blocksQuery(ctx context.Context, p blocksParams) (blocks.Quer
 	if err != nil {
 		return blocks.Query{}, err
 	}
-	from, err := parseTimeParam(p.From, loc, false)
+	rawFrom, err := sv.expandFrom(ctx, p.From, loc)
+	if err != nil {
+		return blocks.Query{}, err
+	}
+	from, err := parseTimeParam(rawFrom, loc, false)
 	if err != nil {
 		return blocks.Query{}, errBadRequest("from: " + err.Error())
 	}
@@ -605,9 +608,6 @@ func (sv *service) blocksQuery(ctx context.Context, p blocksParams) (blocks.Quer
 	}
 	if from >= to {
 		return blocks.Query{}, errBadRequest("from must be before to")
-	}
-	if to-from > maxBlockRangeDays*24*3600 {
-		return blocks.Query{}, errBadRequest(fmt.Sprintf("range must not exceed %d days", maxBlockRangeDays))
 	}
 	gap, err := sv.idleGap(p.IdleGap, st)
 	if err != nil {
@@ -718,8 +718,10 @@ func (sv *service) blocksJSON(ctx context.Context, p blocksParams) (*jsonBody, e
 		return nil, err
 	}
 	key := fmt.Sprintf("blocks.json|%t|%s", p.SummaryOnly, blocksCacheKey(q))
-	v, err := sv.cached(key, sv.blockViewTTL(), func() (any, error) {
-		resp, err := sv.computeBlocks(ctx, q)
+	// Very long ranges are not cached: each response holds most of the history.
+	long := q.ToTS-q.FromTS > int64(chunkThresholdDays+1)*86400
+	build := func() (any, error) {
+		resp, err := sv.queryBlocks(ctx, q, !long)
 		if err != nil {
 			return nil, err
 		}
@@ -727,7 +729,13 @@ func (sv *service) blocksJSON(ctx context.Context, p blocksParams) (*jsonBody, e
 			resp = summaryOnlyResponse(resp)
 		}
 		return newJSONBody(resp)
-	})
+	}
+	var v any
+	if long {
+		v, err = build()
+	} else {
+		v, err = sv.cached(key, sv.blockViewTTL(), build)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -822,9 +830,9 @@ func (sv *service) dashboardJSON(ctx context.Context) (*jsonBody, error) {
 
 // metricsJSON caches /metrics responses. Ranges anchored to "now" (explicit
 // range without an end) are not cacheable and bypass the cache.
-func (sv *service) metricsJSON(ctx context.Context, p blocksParams, days string) (*jsonBody, error) {
+func (sv *service) metricsJSON(ctx context.Context, p blocksParams, days, bucket string) (*jsonBody, error) {
 	compute := func() (any, error) {
-		m, err := sv.metrics(ctx, p, days)
+		m, err := sv.metrics(ctx, p, days, bucket)
 		if err != nil {
 			return nil, err
 		}
@@ -843,9 +851,10 @@ func (sv *service) metricsJSON(ctx context.Context, p blocksParams, days string)
 		return nil, err
 	}
 	today := sv.now().In(loc).Format("2006-01-02")
-	key := fmt.Sprintf("metrics|%s|%q|%q|%q|%q|%q|%q|%q", today, st.Timezone,
-		strings.TrimSpace(p.From), strings.TrimSpace(p.To), strings.TrimSpace(p.IdleGap),
-		strings.TrimSpace(p.Collector), strings.TrimSpace(p.Agent), strings.TrimSpace(days))
+	key := fmt.Sprintf("metrics|%s|%q|%q|%q|%q|%q|%q|%q|%q", today, st.Timezone,
+		strings.ToLower(strings.TrimSpace(p.From)), strings.TrimSpace(p.To), strings.TrimSpace(p.IdleGap),
+		strings.TrimSpace(p.Collector), strings.TrimSpace(p.Agent), strings.ToLower(strings.TrimSpace(days)),
+		strings.ToLower(strings.TrimSpace(bucket)))
 	v, err := sv.cached(key, sv.blockViewTTL(), compute)
 	if err != nil {
 		return nil, err
@@ -854,10 +863,11 @@ func (sv *service) metricsJSON(ctx context.Context, p blocksParams, days string)
 }
 
 // activityDays aggregates per-day activity for the trailing months calendar
-// months (including the current one) in the configured timezone.
+// months (including the current one) in the configured timezone. months=0
+// means all time: from the month of the earliest recorded event.
 func (sv *service) activityDays(ctx context.Context, months int) (protocol.ActivityDaysResponse, error) {
-	if months < 1 || months > 24 {
-		return protocol.ActivityDaysResponse{}, errBadRequest("months must be between 1 and 24")
+	if months < 0 || months > maxRangeMonths {
+		return protocol.ActivityDaysResponse{}, errBadRequest(`months must be a positive integer or "all"`)
 	}
 	st, loc, err := sv.settings(ctx)
 	if err != nil {
@@ -865,6 +875,17 @@ func (sv *service) activityDays(ctx context.Context, months int) (protocol.Activ
 	}
 	now := sv.now().In(loc)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
+	if months == 0 {
+		first, err := sv.allTimeFrom(ctx, loc)
+		if err != nil {
+			return protocol.ActivityDaysResponse{}, err
+		}
+		f := time.Unix(first, 0).In(loc)
+		months = (now.Year()-f.Year())*12 + int(now.Month()-f.Month()) + 1
+		if months < 1 {
+			months = 1
+		}
+	}
 	start := monthStart.AddDate(0, 1-months, 0).Unix()
 	end := monthStart.AddDate(0, 1, 0).Unix()
 	key := fmt.Sprintf("activity|%d|%q|%d|%d", months, st.Timezone, start, end)

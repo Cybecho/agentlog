@@ -395,3 +395,32 @@ func TestPathTraversalStaysInEmbed(t *testing.T) {
 		t.Fatalf("source file leaked via traversal")
 	}
 }
+
+// Every period chooser offers 전체 (all time), sent to the server as days=all / from=all.
+func TestAllTimePeriodOptions(t *testing.T) {
+	assertContains(t, "index.html", asset(t, "/"),
+		`data-span="all"`, `data-days="all"`, `data-range="all"`, `data-preset="all"`,
+	)
+	assertContains(t, "app.js", asset(t, "/app.js"),
+		`params.days = 'all'`, `days: 'all'`, `state.exportAll ? 'all'`, `months=all`,
+	)
+	if strings.Contains(asset(t, "/app.js"), "최대 366일") {
+		t.Error("export modal still caps the range at 366 days")
+	}
+}
+
+// Usability: state survives reload/Back, keyboard shortcuts, grouped exports.
+func TestUsabilityAffordances(t *testing.T) {
+	index := asset(t, "/")
+	js := asset(t, "/app.js")
+	assertContains(t, "index.html", index,
+		`aria-keyshortcuts="/"`, `aria-keyshortcuts="t"`, `class="menu"`, `role="listbox"`, `class="shortcut-hint`,
+	)
+	assertContains(t, "app.js", js,
+		// Back/Forward re-read the URL query before switching views.
+		`window.addEventListener('popstate', function () {`, `state.pendingQuery = new URLSearchParams(location.search)`,
+		// The query is applied before the header and history entry are written.
+		"applyPendingQuery();\n    writePageURL(!!push);\n    loadTab(tab);",
+		`function shortcut(e)`, `function emptyDay(`, `function errorBox(`, `localStorage.setItem('agentlog.prefs'`,
+	)
+}

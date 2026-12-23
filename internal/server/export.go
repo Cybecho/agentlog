@@ -19,8 +19,7 @@ import (
 )
 
 const (
-	maxExportRangeDays = 366
-	xlsxMaxCellRunes   = 32000
+	xlsxMaxCellRunes = 32000
 
 	xlsxStyleNormal  = 0
 	xlsxStyleHeader  = 1
@@ -113,7 +112,12 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p := paramsFrom(r)
-	from, to, err := s.parseExportRange(strings.TrimSpace(q.Get("date")), p.From, p.To, loc)
+	rawFrom, err := s.svc.expandFrom(r.Context(), p.From, loc)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	from, to, err := s.parseExportRange(strings.TrimSpace(q.Get("date")), rawFrom, p.To, loc)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -125,7 +129,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := s.svc.queryBlocks(r.Context(), blocks.Query{
+	bs, err := s.svc.collectBlocks(r.Context(), blocks.Query{
 		FromTS:      from,
 		ToTS:        to,
 		IdleGapMin:  gap,
@@ -134,7 +138,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		Agent:       strings.TrimSpace(p.Agent),
 		Project:     p.Project,
 		Q:           p.Q,
-	}, false)
+	}, loc)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -144,18 +148,18 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 
 	switch format {
 	case "csv":
-		if err := writeExportCSV(w, filename, resp.Blocks, loc); err != nil {
+		if err := writeExportCSV(w, filename, bs, loc); err != nil {
 			s.writeError(w, r, err)
 			return
 		}
 	case "xlsx":
-		if err := writeExportXLSX(w, filename, resp.Blocks, loc); err != nil {
+		if err := writeExportXLSX(w, filename, bs, loc); err != nil {
 			s.writeError(w, r, err)
 			return
 		}
 	}
 
-	s.log.Info("export.generated", "format", format, "blocks", len(resp.Blocks), "from_ts", from, "to_ts", to)
+	s.log.Info("export.generated", "format", format, "blocks", len(bs), "from_ts", from, "to_ts", to)
 }
 
 func (s *Server) parseExportRange(dateStr, fromStr, toStr string, loc *time.Location) (int64, int64, error) {
@@ -195,9 +199,6 @@ func (s *Server) parseExportRange(dateStr, fromStr, toStr string, loc *time.Loca
 
 	if from >= to {
 		return 0, 0, errBadRequest("from must be before to")
-	}
-	if to-from > maxExportRangeDays*24*3600 {
-		return 0, 0, errBadRequest(fmt.Sprintf("range must not exceed %d days", maxExportRangeDays))
 	}
 	return from, to, nil
 }

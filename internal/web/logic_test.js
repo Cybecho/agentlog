@@ -120,4 +120,27 @@ var left = api.deviceDisplayName({ id: 'abc12345', hostname: 'localhost.localdom
 var right = api.deviceDisplayName({ id: 'def67890', hostname: 'localhost.localdomain', last_ip: '203.0.113.10' });
 assert(left !== right && left.indexOf('abc123') >= 0 && right.indexOf('203.0.113.10') >= 0, 'device names ' + left + ' / ' + right);
 
+// All-time ranges and remembered state travel in the URL.
+assert(api.sharePath('projects', { days: 'all' }) === '/projects?days=all', 'projects all link ' + api.sharePath('projects', { days: 'all' }));
+assert(api.sharePath('analytics', { days: 'all', panel: 'logs' }) === '/analytics?panel=logs&days=all', 'analytics link ' + api.sharePath('analytics', { days: 'all', panel: 'logs' }));
+assert(api.sharePath('timeline', { range: 'all', mode: 'project' }).indexOf('range=all') >= 0, 'timeline all link');
+assert(api.sharePath('calendar', { date: '2026-12-10', cal: 'week', hide: 'codex' }).indexOf('hide=codex') >= 0, 'hidden agents kept');
+assert(api.sharePath('projects', { days: '30', off: '-2' }).indexOf('off=-2') >= 0, 'period offset kept');
+assert(api.validSpan('all') && api.validSpan(90) && !api.validSpan(45), 'valid spans');
+api.setTimezone('Asia/Seoul');
+assert(api.allRangeLabel(null) === '전체 기간', 'all label before data');
+assert(api.allRangeLabel({ from_ts: Date.UTC(2026, 6, 26, 15, 0, 0) / 1000, to_ts: Date.UTC(2026, 11, 23, 15, 0, 0) / 1000 }) === '전체 기간 (2026.07.27 – 2026.12.23)',
+  'all label ' + api.allRangeLabel({ from_ts: Date.UTC(2026, 6, 26, 15, 0, 0) / 1000, to_ts: Date.UTC(2026, 11, 23, 15, 0, 0) / 1000 }));
+
+// Multi-day lists always show the date, even for same-day blocks.
+const span = api.fmtSpan(t1002, t1141);
+assert(span === '12/09 10:02–11:41', 'dated span ' + span);
+assert(api.fmtSpan(dec7_2053, dec8_1310) === '12/07 20:53–12/08 13:10', 'cross-day span');
+
+// Empty days offer the nearest recorded days.
+api.setActiveDays({ '2026-12-01': {}, '2026-12-05': {}, '2026-12-20': {} });
+assert(api.nearestActiveDay('2026-12-10', -1) === '2026-12-05', 'previous active day');
+assert(api.nearestActiveDay('2026-12-10', 1) === '2026-12-20', 'next active day');
+assert(api.nearestActiveDay('2026-12-01', -1) === '', 'no earlier day');
+
 console.log('ui logic ok');

@@ -90,8 +90,9 @@ func TestMetricsAPI(t *testing.T) {
 	if m.TotalBlocks != 1 || m.TotalTokens.Input != 100 || m.TotalTokens.CacheRead != 100 || m.CacheHitRate != 50 || len(m.DailyTrend) != 2 {
 		t.Fatalf("metrics: %+v", m)
 	}
-	e.mustCode(e.do("GET", "/api/v1/metrics?days=181", nil, nil), 400)
-	e.mustCode(e.do("GET", "/api/v1/metrics?from=2025-01-01&to=2026-01-01", nil, nil), 400)
+	for _, bad := range []string{"days=0", "days=abc", "days=36501", "bucket=year", "days=all&bucket=day&from=1900-01-01"} {
+		e.mustCode(e.do("GET", "/api/v1/metrics?"+bad, nil, nil), 400)
+	}
 	protected := New(Config{AuthMode: AuthPassword, AdminPassword: "secret"}, e.repo, nil, nil, nil)
 	for _, path := range []string{"/api/v1/metrics", "/api/v1/logs"} {
 		r, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, path, nil)

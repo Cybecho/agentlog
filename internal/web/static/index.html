@@ -80,6 +80,7 @@
           <span class="row gap-sm"><span class="icon theme-icon" aria-hidden="true">light_mode</span><span id="theme-label">라이트 모드</span></span>
           <kbd class="mono muted">⌘⇧L</kbd>
         </button>
+        <p class="shortcut-hint mono muted">단축키 · ←/→ 기간 · T 오늘 · / 검색 · 1–7 메뉴 · R 새로고침</p>
         <button id="logout-btn" class="side-btn" type="button" hidden><span class="row gap-sm"><span class="icon" aria-hidden="true">logout</span>로그아웃</span></button>
       </div>
     </aside>
@@ -92,7 +93,7 @@
             <button id="nav-next" class="icon-btn" type="button" aria-label="다음 기간"><span class="icon" aria-hidden="true">chevron_right</span></button>
           </div>
           <h1 id="page-title">AgentLog</h1>
-          <button id="nav-today" class="btn btn-sm" type="button">오늘</button>
+          <button id="nav-today" class="btn btn-sm" type="button" title="오늘로 이동 (T)" aria-keyshortcuts="t">오늘</button>
         </div>
         <div class="row wrap gap-sm">
           <div id="view-switcher" class="segmented" role="group" aria-label="캘린더 보기 전환">
@@ -104,16 +105,17 @@
             <button type="button" data-range="day" aria-pressed="true">일간</button>
             <button type="button" data-range="week" aria-pressed="false">주간</button>
             <button type="button" data-range="month" aria-pressed="false">월간</button>
+            <button type="button" data-range="all" aria-pressed="false">전체</button>
           </div>
           <div class="search-box global-search">
             <span class="icon" aria-hidden="true">search</span>
             <label class="sr-only" for="global-q">전역 검색</label>
-            <input id="global-q" class="control" type="search" placeholder="블록 · 제목 · 프로젝트 검색" autocomplete="off">
-            <div id="global-results" class="search-pop" hidden></div>
+            <input id="global-q" class="control" type="search" placeholder="블록 · 제목 · 프로젝트 검색 ( / )" autocomplete="off" aria-controls="global-results" aria-expanded="false" aria-keyshortcuts="/">
+            <div id="global-results" class="search-pop" role="listbox" aria-label="검색 결과" hidden></div>
           </div>
           <button id="copy-link" class="icon-btn" type="button" aria-label="링크 복사" title="링크 복사"><span class="icon" aria-hidden="true">link</span></button>
           <button id="header-export" class="icon-btn" type="button" data-action="open-export-current" aria-label="추출" title="추출"><span class="icon" aria-hidden="true">download</span></button>
-          <button class="icon-btn" type="button" data-action="refresh" aria-label="새로고침" title="새로고침"><span class="icon" aria-hidden="true">refresh</span></button>
+          <button class="icon-btn" type="button" data-action="refresh" aria-label="새로고침" title="새로고침 (R)"><span class="icon" aria-hidden="true">refresh</span></button>
         </div>
       </header>
       <div id="filter-banner" class="filter-banner" hidden></div>
@@ -208,15 +210,20 @@
                 <option value="failed">실패</option>
                 <option value="incomplete">미완료</option>
               </select>
-              <input id="j-date" class="control mono" type="date" aria-label="날짜">
+              <input id="j-date" class="control mono" type="date" aria-label="날짜" min="2000-01-01">
             </div>
             <div class="row wrap gap-sm">
               <button class="btn" data-action="journal-copy" type="button"><span class="icon" aria-hidden="true">content_copy</span>마크다운 복사</button>
-              <button class="btn" data-action="journal-export" type="button">.md</button>
-              <button class="btn" data-action="journal-export-csv" type="button">CSV</button>
-              <button class="btn" data-action="journal-export-xlsx" type="button">Excel(.xlsx)</button>
-              <button class="btn" data-action="open-export-journal" type="button">기간 일괄 추출</button>
-              <button id="journal-batch" class="btn" type="button">요약 일괄 생성</button>
+              <details class="menu">
+                <summary class="btn"><span class="icon" aria-hidden="true">download</span>내보내기<span class="icon" aria-hidden="true">expand_more</span></summary>
+                <div class="menu-pop" role="menu">
+                  <button class="menu-item" role="menuitem" data-action="journal-export" type="button">이 날짜 · Markdown (.md)</button>
+                  <button class="menu-item" role="menuitem" data-action="journal-export-csv" type="button">이 날짜 · CSV</button>
+                  <button class="menu-item" role="menuitem" data-action="journal-export-xlsx" type="button">이 날짜 · Excel (.xlsx)</button>
+                  <button class="menu-item" role="menuitem" data-action="open-export-journal" type="button">기간 지정 일괄 추출…</button>
+                </div>
+              </details>
+              <button id="journal-batch" class="btn" type="button"><span class="icon" aria-hidden="true">auto_awesome</span>요약 일괄 생성</button>
               <span id="journal-batch-status" class="body-sm muted" aria-live="polite"></span>
             </div>
           </form>
@@ -268,6 +275,7 @@
               <button type="button" data-span="14">14일</button>
               <button type="button" data-span="30">30일</button>
               <button type="button" data-span="90">90일</button>
+              <button type="button" data-span="all">전체</button>
             </div>
             <div id="proj-merge" class="segmented" role="group" aria-label="프로젝트 묶음 방식">
               <button type="button" data-merge="true" aria-pressed="true">프로젝트 병합</button>
@@ -318,6 +326,7 @@
               <button type="button" data-days="14">14일</button>
               <button type="button" data-days="30">30일</button>
               <button type="button" data-days="90">90일</button>
+              <button type="button" data-days="all">전체</button>
             </div>
             <select id="metric-collector" class="control mono" aria-label="기기"><option value="">모든 기기</option></select>
             <select id="metric-agent" class="control" aria-label="에이전트"></select>
@@ -564,6 +573,7 @@
           <button class="chip exp-preset" data-preset="last-month" type="button">지난 달</button>
           <button class="chip exp-preset" data-preset="30d" type="button">최근 30일</button>
           <button class="chip exp-preset" data-preset="90d" type="button">최근 90일</button>
+          <button class="chip exp-preset" data-preset="all" type="button">전체 기간</button>
         </div>
       </div>
       <div class="form-grid">

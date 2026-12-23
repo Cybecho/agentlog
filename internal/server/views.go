@@ -14,13 +14,16 @@ import (
 
 // View endpoint limits and defaults.
 const (
-	viewMaxRangeDays       = 180
 	viewTimelineDays       = 1  // Infra Gantt defaults to today
 	viewProjectsDays       = 30 // Project explorer defaults to the last 30 days
 	folderTreeMaxDepth     = 5  // levels kept in the folder tree (after root compression)
 	folderTreeMaxChildren  = 50 // nodes kept per tree level
 	folderSegmentsCap      = 16 // bound on path segments considered per folder
 	projectTopFoldersLimit = 8
+	// longRangeProjectBlocks caps each project's blocks list (most recent
+	// first kept) for ranges longer than chunkThresholdDays so all-time
+	// responses stay bounded; block_count and the totals remain exact.
+	longRangeProjectBlocks = 60
 	unspecifiedProject     = "(미지정)"
 )
 
@@ -62,8 +65,9 @@ func parseMergeParam(v string) (bool, error) {
 // resolveViewRange turns date | from/to | days into [from, to). Precedence is
 // date, then from/to, then days, then the per-view default (defaultDays ending
 // tomorrow midnight). live reports a range anchored to the current instant
-// (from without to), which must not be cached.
-func resolveViewRange(p viewParams, defaultDays int, loc *time.Location, now time.Time) (from, to int64, live bool, err error) {
+// (from without to), which must not be cached. There is no maximum range;
+// days=all and from=all start at allFrom() (the earliest data day).
+func resolveViewRange(p viewParams, defaultDays int, loc *time.Location, now time.Time, allFrom func() (int64, error)) (from, to int64, live bool, err error) {
 	date := strings.TrimSpace(p.Date)
 	rawFrom, rawTo := strings.TrimSpace(p.From), strings.TrimSpace(p.To)
 	switch {
@@ -74,7 +78,11 @@ func resolveViewRange(p viewParams, defaultDays int, loc *time.Location, now tim
 		}
 		from, to = day.Unix(), day.AddDate(0, 0, 1).Unix()
 	case rawFrom != "" || rawTo != "":
-		if from, err = parseTimeParam(rawFrom, loc, false); err != nil {
+		if isAllToken(rawFrom) {
+			if from, err = allFrom(); err != nil {
+				return 0, 0, false, err
+			}
+		} else if from, err = parseTimeParam(rawFrom, loc, false); err != nil {
 			return 0, 0, false, errBadRequest("from: " + err.Error())
 		}
 		if to, err = parseTimeParam(rawTo, loc, true); err != nil {
@@ -86,20 +94,20 @@ func resolveViewRange(p viewParams, defaultDays int, loc *time.Location, now tim
 		if from == 0 {
 			from = to - 86400
 		}
-		if to-from > viewMaxRangeDays*86400 {
-			return 0, 0, false, errBadRequest(fmt.Sprintf("range must not exceed %d days", viewMaxRangeDays))
-		}
 	default:
-		days := int64(defaultDays)
-		if v := strings.TrimSpace(p.Days); v != "" {
-			days, err = parseInt64(v)
-			if err != nil || days < 1 || days > viewMaxRangeDays {
-				return 0, 0, false, errBadRequest(fmt.Sprintf("days must be an integer between 1 and %d", viewMaxRangeDays))
-			}
+		days, all, derr := parseDaysParam(p.Days, int64(defaultDays))
+		if derr != nil {
+			return 0, 0, false, derr
 		}
-		n := now.In(loc)
-		today := time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, loc)
-		from, to = today.AddDate(0, 0, 1-int(days)).Unix(), today.AddDate(0, 0, 1).Unix()
+		today := localMidnight(now, loc)
+		to = today.AddDate(0, 0, 1).Unix()
+		if all {
+			if from, err = allFrom(); err != nil {
+				return 0, 0, false, err
+			}
+		} else {
+			from = today.AddDate(0, 0, 1-int(days)).Unix()
+		}
 	}
 	if from >= to {
 		return 0, 0, false, errBadRequest("from must be before to")
@@ -108,6 +116,15 @@ func resolveViewRange(p viewParams, defaultDays int, loc *time.Location, now tim
 }
 
 // ---------------------------------------------------------------- service
+
+// projectsResult is the /views/projects payload with range metadata.
+type projectsResult struct {
+	protocol.ProjectsExplorerResponse
+	// ProjectBlocksLimit is 0 when every project's blocks list is complete;
+	// otherwise each list holds at most this many most recent blocks
+	// (compare len(blocks) with block_count).
+	ProjectBlocksLimit int `json:"project_blocks_limit"`
+}
 
 // viewJSON serves GET /views/timeline and /views/projects through the
 // response cache. Keys use the resolved bounds, so "today" rolls over
@@ -125,7 +142,7 @@ func (sv *service) viewJSON(ctx context.Context, kind viewKind, p viewParams) (*
 	if kind == viewTimeline {
 		defaultDays = viewTimelineDays
 	}
-	from, to, live, err := resolveViewRange(p, defaultDays, loc, sv.now())
+	from, to, live, err := resolveViewRange(p, defaultDays, loc, sv.now(), func() (int64, error) { return sv.allTimeFrom(ctx, loc) })
 	if err != nil {
 		return nil, err
 	}
@@ -141,9 +158,12 @@ func (sv *service) viewJSON(ctx context.Context, kind viewKind, p viewParams) (*
 	compute := func() (any, error) {
 		var res protocol.BlocksResponse
 		var err error
-		if live {
+		switch {
+		case calendarDays(q.FromTS, q.ToTS, loc) > chunkThresholdDays:
+			res.Blocks, err = sv.collectBlocks(ctx, q, loc)
+		case live:
 			res, err = sv.queryBlocks(ctx, q, false)
-		} else {
+		default:
 			res, err = sv.computeBlocks(ctx, q)
 		}
 		if err != nil {
@@ -157,7 +177,16 @@ func (sv *service) viewJSON(ctx context.Context, kind viewKind, p viewParams) (*
 		if kind == viewTimeline {
 			return newJSONBody(buildTimeline(vd, from, to, st.Timezone, gap, merge, q.CollectorID))
 		}
-		return newJSONBody(buildProjectsExplorer(vd, from, to, st.Timezone, merge))
+		res2 := projectsResult{ProjectsExplorerResponse: buildProjectsExplorer(vd, from, to, st.Timezone, merge)}
+		if calendarDays(from, to, loc) > chunkThresholdDays {
+			res2.ProjectBlocksLimit = longRangeProjectBlocks
+			for i := range res2.Projects {
+				if bs := res2.Projects[i].Blocks; len(bs) > longRangeProjectBlocks {
+					res2.Projects[i].Blocks = bs[len(bs)-longRangeProjectBlocks:] // sorted by start
+				}
+			}
+		}
+		return newJSONBody(res2)
 	}
 	if live {
 		v, err := compute()

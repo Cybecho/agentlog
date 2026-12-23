@@ -131,4 +131,28 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 	created_at         INTEGER NOT NULL
 );
 `,
+	// v6: Hermes cumulative-usage reconciliation. hermes_reported_events keeps
+	// exactly what collectors reported for Hermes events; usage_events holds the
+	// reconciled (effective) values derived from it, so the adjustment is
+	// recomputable and reversible. Existing rows are copied as reported.
+	`
+CREATE TABLE IF NOT EXISTS hermes_reported_events (
+	collector_id       TEXT NOT NULL REFERENCES collectors(id) ON DELETE CASCADE,
+	agent              TEXT NOT NULL,
+	thread_id          TEXT NOT NULL,
+	source_event_id    TEXT NOT NULL,
+	input_tokens       INTEGER NOT NULL DEFAULT 0,
+	output_tokens      INTEGER NOT NULL DEFAULT 0,
+	cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+	cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+	reasoning_tokens   INTEGER NOT NULL DEFAULT 0,
+	reported_at        INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (collector_id, agent, thread_id, source_event_id)
+);
+INSERT OR IGNORE INTO hermes_reported_events(collector_id, agent, thread_id, source_event_id,
+	input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_at)
+SELECT collector_id, agent, thread_id, source_event_id,
+	input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, 0
+FROM usage_events WHERE agent = 'hermes';
+`,
 }

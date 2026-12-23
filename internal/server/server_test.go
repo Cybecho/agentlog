@@ -677,7 +677,19 @@ func TestActivityDaysTimezoneAndBounds(t *testing.T) {
 	if got.FirstTS != events[2].EventTS || got.LastTS != events[0].EventTS || len(got.Days) != 1 || got.Days[0].Date != "2026-12-10" || got.Days[0].Events != 2 || got.Days[0].NonCacheTokens != 5 || got.Days[0].TotalTokens != 9 || strings.Join(got.Days[0].Agents, ",") != "a,z" {
 		t.Fatalf("activity=%+v", got)
 	}
-	e.mustCode(e.do("GET", "/api/v1/activity-days?months=25", nil, nil), 400)
+	// No upper bound; months=all spans from the earliest event's month.
+	e.mustCode(e.do("GET", "/api/v1/activity-days?months=25", nil, nil), 200).decode(t, &got)
+	if len(got.Days) != 2 {
+		t.Fatalf("months=25 days=%+v", got.Days)
+	}
+	got = protocol.ActivityDaysResponse{}
+	e.mustCode(e.do("GET", "/api/v1/activity-days?months=all", nil, nil), 200).decode(t, &got)
+	if len(got.Days) != 2 || got.Days[0].Date != time.Unix(events[2].EventTS, 0).In(kstLoc(t)).Format("2006-01-02") {
+		t.Fatalf("months=all days=%+v", got.Days)
+	}
+	for _, bad := range []string{"0", "-1", "abc", "1201"} {
+		e.mustCode(e.do("GET", "/api/v1/activity-days?months="+bad, nil, nil), 400)
+	}
 	p := newEnv(t, Config{AuthMode: AuthProxyHeader}, nil)
 	p.mustCode(p.do("GET", "/api/v1/activity-days", nil, nil), 401)
 }
