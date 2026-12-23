@@ -87,6 +87,8 @@ assert(api.agentLabel('grokbot') === 'Grokbot', 'label');
 assert(api.FAMILIES.some(function (f) { return f.id === 'grokbot'; }), 'FAMILIES');
 assert(api.AGENT_OPTIONS.some(function (a) { return a[0] === 'grokbot' && a[1] === 'Grokbot'; }), 'AGENT_OPTIONS');
 assert(api.RUNTIMES.indexOf('grokbot') >= 0, 'RUNTIMES');
+assert(api.famOf('copilot') === 'copilot' && api.agentLabel('copilot') === 'Copilot', 'copilot label');
+assert(api.RUNTIMES.indexOf('copilot') >= 0, 'copilot runtime');
 
 let log = api.fmtLogTime('2026-12-07T15:18:00.000Z');
 assert(typeof log === 'string' && log.indexOf('00:18:00') >= 0, 'Seoul log time=' + log);

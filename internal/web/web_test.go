@@ -259,7 +259,7 @@ func TestPairingDevicesAndSettings(t *testing.T) {
 		`'/pairing/codes'`, `auto_approve:`, `'/install.sh | sh -s -- '`, `'/install.ps1 | iex'`,
 		`api('PATCH', '/collectors/'`, `/approve`, `/rotate`, `/revoke`, `api('GET', '/dashboard')`,
 		`collector_ip`, `last_ip`, `infraTag`, `이름·색상 편집`, `런타임 상세`,
-		`var RUNTIMES = ['claude', 'codex', 'hermes', 'antigravity', 'pi', 'grokbot'];`,
+		`var RUNTIMES = ['claude', 'codex', 'hermes', 'antigravity', 'copilot', 'pi', 'grokbot'];`,
 		`{ id: 'grokbot', label: 'Grokbot' }`, `['grokbot', 'Grokbot']`, `function safeTZ`,
 		`api('PUT', '/settings'`, `'/auth/status'`, `fetch('/healthz'`,
 	)

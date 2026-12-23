@@ -15,6 +15,7 @@ import (
 // Antigravity reads Antigravity CLI step transcripts:
 //
 //	~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl
+//	~/.gemini/antigravity-acp/brain/<uuid>/... (same format, sessions started by OpenBot)
 //
 // transcript_full.jsonl (unabridged tool outputs) is NEVER opened: paths are
 // constructed explicitly, never globbed.
@@ -27,10 +28,14 @@ type Antigravity struct {
 // TranscriptName is the only file read per brain directory.
 const TranscriptName = "transcript.jsonl"
 
+// openBotAntigravityDir is the Antigravity data directory used only by OpenBot.
+const openBotAntigravityDir = "antigravity-acp"
+
 // NewAntigravity creates the Antigravity adapter. RuntimePaths["antigravity"] lists brain roots.
 func NewAntigravity(opts Options) *Antigravity {
 	home := opts.home()
-	return &Antigravity{opts: opts, z: NewSanitizer(home), roots: opts.paths(protocol.AgentAntigravity, filepath.Join(home, ".gemini", "antigravity-cli", "brain"))}
+	return &Antigravity{opts: opts, z: NewSanitizer(home), roots: opts.paths(protocol.AgentAntigravity,
+		filepath.Join(home, ".gemini", "antigravity-cli", "brain"), filepath.Join(home, ".gemini", openBotAntigravityDir, "brain"))}
 }
 
 // Name implements Adapter.
@@ -128,6 +133,9 @@ func (a *Antigravity) scanTranscript(id, path string, sinceTS int64, res *ScanRe
 	defer f.Close()
 	acc := newAccumulator(protocol.AgentAntigravity, ParserAntigravity)
 	acc.threadID = id
+	if strings.Contains(filepath.ToSlash(path), "/"+openBotAntigravityDir+"/") {
+		acc.gateway = GatewayOpenBot
+	}
 	var model string
 	var events []protocol.UsageEvent
 	err = forEachLine(f, func(lineNo int, line []byte) {

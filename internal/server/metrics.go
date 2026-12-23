@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Cybecho/agentlog/internal/blocks"
+	"github.com/Cybecho/agentlog/internal/store"
 	"github.com/Cybecho/agentlog/pkg/protocol"
 )
 
@@ -20,6 +21,8 @@ type metricsResult struct {
 	Bucket string `json:"bucket"`
 	// AllTime is true when the range was requested with days=all or from=all.
 	AllTime bool `json:"all_time"`
+	// OpenBotModels lists which models OpenBot used, busiest first.
+	OpenBotModels []openBotModel `json:"openbot_models"`
 }
 
 // metricsRange resolves from/to | days (incl. "all") into [from, to).
@@ -96,7 +99,11 @@ func (sv *service) metrics(ctx context.Context, p blocksParams, daysParam, bucke
 	if err := sv.forEachBlockChunk(ctx, q, loc, func(bs []protocol.WorkBlock) { acc.add(bs) }); err != nil {
 		return metricsResult{}, err
 	}
-	return metricsResult{MetricsResponse: acc.finish(), Bucket: bucket, AllTime: all}, nil
+	usage, err := sv.repo.GatewayModelUsage(ctx, "openbot", store.EventFilter{FromTS: from, ToTS: to, CollectorID: q.CollectorID, Agent: q.Agent})
+	if err != nil {
+		return metricsResult{}, err
+	}
+	return metricsResult{MetricsResponse: acc.finish(), Bucket: bucket, AllTime: all, OpenBotModels: openBotModels(usage)}, nil
 }
 
 // Long ranges are computed in chunks. Blocks never cross local midnight (the

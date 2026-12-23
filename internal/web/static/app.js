@@ -12,12 +12,13 @@
     { id: 'codex', label: 'Codex' },
     { id: 'hermes', label: 'Hermes' },
     { id: 'antigravity', label: 'Antigravity' },
+    { id: 'copilot', label: 'Copilot' },
     { id: 'pi', label: 'Pi/OMP' },
     { id: 'grokbot', label: 'Grokbot' }
   ];
   // Server-side agent filter values. grokbot has no file scanner; it is ingested directly.
-  var AGENT_OPTIONS = [['claude', 'Claude'], ['codex', 'Codex'], ['hermes', 'Hermes'], ['antigravity', 'Antigravity'], ['pi', 'Pi'], ['omp', 'OMP'], ['grokbot', 'Grokbot']];
-  var RUNTIMES = ['claude', 'codex', 'hermes', 'antigravity', 'pi', 'grokbot'];
+  var AGENT_OPTIONS = [['claude', 'Claude'], ['codex', 'Codex'], ['hermes', 'Hermes'], ['antigravity', 'Antigravity'], ['copilot', 'Copilot'], ['pi', 'Pi'], ['omp', 'OMP'], ['grokbot', 'Grokbot']];
+  var RUNTIMES = ['claude', 'codex', 'hermes', 'antigravity', 'copilot', 'pi', 'grokbot'];
   var STATUS = {
     online: { label: '온라인', color: 'var(--codex)' },
     delayed: { label: '지연', color: 'var(--claude)' },
@@ -301,6 +302,7 @@
     return f ? f.label : '기타';
   }
   function agentLabel(a) { return famOf(a) === 'other' ? (a || '-') : famLabel(famOf(a)); }
+  function gatewayLabel(g) { return g === 'openbot' ? 'OpenBot' : g; }
   function agClass(a) { return 'ag-' + famOf(a); }
   function totalTokens(t) { t = t || {}; return (t.input || 0) + (t.output || 0) + (t.cache_read || 0) + (t.cache_write || 0) + (t.reasoning || 0); }
   function nonCache(t) { t = t || {}; return (t.input || 0) + (t.output || 0) + (t.reasoning || 0); }
@@ -1463,7 +1465,7 @@
     var meta = [
       b.project && '프로젝트 ' + b.project,
       asArray(b.models).length && '모델 ' + asArray(b.models).join(', '),
-      asArray(b.gateways).length && 'gw ' + asArray(b.gateways).join(', '),
+      asArray(b.gateways).length && '실행 경로 ' + asArray(b.gateways).map(gatewayLabel).join(', '),
       b.errors && '오류 ' + b.errors,
       '이벤트 ' + (b.event_count || 0),
       b.block_id + (b.root_thread_id ? ' · root ' + b.root_thread_id : '')
@@ -2581,6 +2583,7 @@
     renderTrend(m);
     renderAgentDaily(m);
     renderEfficiency(m);
+    renderOpenBotModels(m);
     renderInfraMatrix(m);
     renderProjects(m);
     renderProjectCompare(m);
@@ -2663,6 +2666,30 @@
     });
   }
 
+  /** Which models OpenBot used in the range, whatever runtime carried them. */
+  function renderOpenBotModels(m) {
+    var rows = asArray(m.openbot_models);
+    var box = clear($('#metric-openbot'));
+    var total = sum(rows, function (r) { return totalTokens(r.tokens); });
+    $('#metric-openbot-meta').textContent = rows.length ? rows.length + '개 모델 · ' + fmtNum(total) + ' 토큰' : '';
+    if (!rows.length) { box.appendChild(h('p', { class: 'body-sm muted' }, '이 기간에는 OpenBot 작업 기록이 없습니다.')); return; }
+    box.appendChild(h('table', { class: 'table' },
+      h('thead', null, h('tr', null, ['모델', '실행 도구', '사용한 봇', '대화', '모델 호출', '총 토큰', '비중'].map(function (x, i) { return h('th', { class: i > 2 ? 'num' : null }, x); }))),
+      h('tbody', null, rows.map(function (r) {
+        var bots = asArray(r.projects).map(function (p) { return p.replace(/^OpenBot · /, '') || '(미지정)'; });
+        var shown = bots.slice(0, 3).join(', ') + (bots.length > 3 ? ' 외 ' + (bots.length - 3) : '');
+        var v = totalTokens(r.tokens);
+        return h('tr', null,
+          h('td', { class: 'mono', title: r.model }, r.model || '(모델 미상)'),
+          h('td', null, h('span', { class: 'row gap-xs ' + agClass(r.agent) }, h('span', { class: 'dot', 'aria-hidden': 'true' }), agentLabel(r.agent))),
+          h('td', { title: bots.join(', ') }, shown),
+          h('td', { class: 'num' }, fmtCount(r.sessions)),
+          h('td', { class: 'num' }, fmtCount(r.requests)),
+          h('td', { class: 'num', title: tokenPartsLabel(r.tokens) }, v ? fmtNum(v) : '토큰 미집계'),
+          h('td', { class: 'num' }, total ? pct(v / total * 100) : '-'));
+      }))));
+  }
+
   function renderInfraMatrix(m) {
     var box = clear($('#metric-infra'));
     var rows = asArray(m.infra_hourly);
@@ -2673,7 +2700,7 @@
     var heads = state.infraDetail
       ? Array.from({ length: 24 }, function (_, i) { return pad2(i); })
       : ['새벽 (00–06)', '오전 (06–12)', '오후 (12–18)', '심야 (18–24)'];
-    var tones = ['ag-claude', 'ag-codex', 'ag-hermes', 'ag-antigravity', 'ag-pi', 'ag-grokbot'];
+    var tones = ['ag-claude', 'ag-codex', 'ag-hermes', 'ag-antigravity', 'ag-pi', 'ag-grokbot', 'ag-copilot'];
     var body = rows.map(function (x, row) {
       var hourly = x.hourly_minutes || [];
       var name = x.collector_name || x.collector_id;

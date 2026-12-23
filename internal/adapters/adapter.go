@@ -32,6 +32,7 @@ const (
 	ParserHermes      = "hermes/v1"
 	ParserAntigravity = "antigravity/v1"
 	ParserPI          = "pi/v1"
+	ParserCopilot     = "copilot/v1"
 )
 
 // Detection modes.
@@ -144,16 +145,19 @@ func expandHome(p, home string) string {
 	return p
 }
 
-// All returns every supported adapter (claude, codex, hermes, antigravity, pi, omp).
+// All returns every supported adapter (claude, codex, hermes, antigravity,
+// copilot, pi, omp). Runtimes that OpenBot can drive also label its sessions.
 func All(opts Options) []Adapter {
 	if opts.Snapshots == nil {
 		opts.Snapshots = NewMemorySnapshots()
 	}
+	openbot := newOpenBotIndex(opts)
 	return []Adapter{
-		NewClaude(opts),
-		NewCodex(opts),
+		withOpenBot(NewClaude(opts), openbot),
+		withOpenBot(NewCodex(opts), openbot),
 		NewHermes(opts),
-		NewAntigravity(opts),
+		withOpenBot(NewAntigravity(opts), openbot),
+		withOpenBot(NewCopilot(opts), openbot),
 		NewPI(opts, protocol.AgentPI),
 		NewPI(opts, protocol.AgentOMP),
 	}

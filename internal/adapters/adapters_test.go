@@ -641,7 +641,7 @@ func TestAllAdaptersDetectAndRuntimePathOverride(t *testing.T) {
 	for _, a := range all {
 		names[a.Name()] = true
 	}
-	for _, n := range []string{protocol.AgentClaude, protocol.AgentCodex, protocol.AgentHermes, protocol.AgentAntigravity, protocol.AgentPI, protocol.AgentOMP} {
+	for _, n := range []string{protocol.AgentClaude, protocol.AgentCodex, protocol.AgentHermes, protocol.AgentAntigravity, protocol.AgentPI, protocol.AgentOMP, protocol.AgentCopilot} {
 		if !names[n] {
 			t.Errorf("missing adapter %s", n)
 		}

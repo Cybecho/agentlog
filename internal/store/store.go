@@ -140,6 +140,9 @@ type Repository interface {
 	ListEvents(ctx context.Context, f EventFilter) ([]protocol.UsageEvent, error)
 	TokenTotals(ctx context.Context, f EventFilter) ([]TokenTotal, error)
 	ActivityDays(ctx context.Context, from, to int64, loc *time.Location) (int64, int64, []protocol.ActivityDay, error)
+	// GatewayModelUsage totals usage per agent, model and project for the
+	// sessions of one gateway. See gateway.go.
+	GatewayModelUsage(ctx context.Context, gateway string, f EventFilter) ([]GatewayModelTotal, error)
 	// EarliestEventTS returns the earliest usage event timestamp (0 when
 	// there is no data); index-backed. See range.go.
 	EarliestEventTS(ctx context.Context) (int64, error)

@@ -439,7 +439,7 @@ func TestNewScannerRealAdaptersEmptyHome(t *testing.T) {
 	}
 	defer st.Close()
 	sc := NewScanner(cfg, st, NewClient(cfg, "test"), "test", t.TempDir())
-	if len(sc.Adapters) != 6 {
+	if len(sc.Adapters) != 7 {
 		t.Fatalf("adapters: %d", len(sc.Adapters))
 	}
 	rep, err := sc.ScanOnce(context.Background(), false)
@@ -447,7 +447,7 @@ func TestNewScannerRealAdaptersEmptyHome(t *testing.T) {
 		t.Fatalf("%+v %v", rep, err)
 	}
 	reqs, _ := fs.snapshot()
-	if len(reqs) != 1 || reqs[0].Heartbeat == nil || len(reqs[0].Heartbeat.Runtimes) != 6 {
+	if len(reqs) != 1 || reqs[0].Heartbeat == nil || len(reqs[0].Heartbeat.Runtimes) != 7 {
 		t.Fatalf("heartbeat: %+v", reqs)
 	}
 }

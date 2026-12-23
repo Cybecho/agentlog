@@ -14,6 +14,7 @@ const (
 	AgentCodex       = "codex"
 	AgentHermes      = "hermes"
 	AgentAntigravity = "antigravity"
+	AgentCopilot     = "copilot"
 	AgentPI          = "pi"
 	AgentOMP         = "omp"
 	// AgentGrokbot is accepted by POST /api/v1/ingest. It has no on-disk

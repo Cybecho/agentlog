@@ -409,6 +409,9 @@ func (c *Codex) parseFile(path string, h *health) (*codexParsed, error) {
 				if acc.parentRef == acc.threadID {
 					acc.parentRef = ""
 				}
+				if str("originator") == GatewayOpenBot {
+					acc.gateway = GatewayOpenBot
+				}
 				if cwd := str("cwd"); cwd != "" {
 					acc.project = c.z.Project(cwd)
 				}

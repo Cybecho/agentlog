@@ -161,6 +161,7 @@ type claudeLine struct {
 	UUID        string          `json:"uuid"`
 	Timestamp   any             `json:"timestamp"`
 	Cwd         string          `json:"cwd"`
+	Entrypoint  string          `json:"entrypoint"`
 	GitBranch   string          `json:"gitBranch"`
 	IsMeta      bool            `json:"isMeta"`
 	IsSidechain bool            `json:"isSidechain"`
@@ -245,6 +246,9 @@ func (c *Claude) scanFile(path, threadID, parentRef, metaPath string, sinceTS in
 		ts := parseTS(l.Timestamp)
 		if l.Cwd != "" && acc.project == "" {
 			acc.project = c.z.Project(l.Cwd)
+		}
+		if l.Entrypoint == GatewayOpenBot {
+			acc.gateway = GatewayOpenBot
 		}
 		if l.GitBranch != "" && l.GitBranch != "HEAD" {
 			acc.gitBranch = l.GitBranch

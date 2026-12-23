@@ -337,7 +337,7 @@ func homeDir() string {
 
 func cmdPreview(ctx context.Context, args []string, stdout io.Writer) error {
 	fs, cfgPath := newFlags("preview")
-	agent := fs.String("agent", "", "only this agent (claude, codex, hermes, antigravity, pi, omp)")
+	agent := fs.String("agent", "", "only this agent (claude, codex, hermes, antigravity, copilot, pi, omp)")
 	limit := fs.Int("limit", 5, "max sessions to show")
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return usageError{err.Error()}

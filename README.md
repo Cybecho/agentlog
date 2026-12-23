@@ -96,8 +96,11 @@ Steps:
 | OpenAI Codex CLI | `codex` | 세션, 토큰(reasoning 포함), 도구 | |
 | Hermes | `hermes` | 세션, 누계 토큰, 게이트웨이 태그 | 누계 모드 |
 | Antigravity | `antigravity` | 세션, 토큰, 도구 | |
+| GitHub Copilot CLI | `copilot` | 세션, 토큰(캐시·reasoning 포함), 도구 | |
 | Pi / OMP | `pi`, `omp` | 세션, 토큰, 도구 | OMP는 Pi 계열 런타임 |
 | Grokbot 등 비파일 에이전트 | `grokbot` (임의 문자열 가능) | 직접 전송한 세션·토큰·도구 | 로컬 로그 스캐너 없음. `POST /api/v1/ingest` |
+
+OpenBot이 Claude·Codex·Antigravity·Copilot으로 실행한 세션은 `gateway: "openbot"`으로 표시하고 프로젝트를 `OpenBot · <봇 이름>`으로 적습니다. 통계 / BI의 **OpenBot 모델별 사용량**에서 실제로 쓴 모델을 볼 수 있습니다. 봇 이름과 첫 요청은 `~/.config/OpenBot/openbot.db`를 읽기 전용으로 열어 확인합니다.
 
 원문 대화는 보내지 않습니다. 첫 요청 · 마지막 응답 꼬리 같은 짧은 근거만 정제(secret 마스킹)되어 전송됩니다.
 
