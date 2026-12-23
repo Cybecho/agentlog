@@ -24,6 +24,9 @@ import (
 // ErrDisabled is returned when the LLM summarizer is not configured.
 var ErrDisabled = errors.New("summarizer: disabled")
 
+// errRateLimited marks an HTTP 429 answer: the caller may wait and retry.
+var errRateLimited = errors.New("summarizer: http 429")
+
 const (
 	defaultTimeout   = 60 * time.Second
 	maxResponseBytes = 1 << 20
@@ -49,6 +52,12 @@ type Summarizer struct {
 
 	mu      sync.Mutex
 	lastRun time.Time
+	topics  topicState
+
+	topicMu   sync.Mutex    // held during a topic pass
+	topicWake chan struct{} // starts a pass early
+	topicGap  time.Duration // pause between topic calls
+	rateWait  time.Duration // pause after a 429
 }
 
 // Option customizes a Summarizer.
@@ -63,6 +72,11 @@ func WithLogger(l *slog.Logger) Option { return func(s *Summarizer) { s.log = l 
 // WithPollInterval sets the scheduler's settings polling interval.
 func WithPollInterval(d time.Duration) Option { return func(s *Summarizer) { s.pollInterval = d } }
 
+// WithTopicPacing sets the pause between topic calls and after a 429 answer.
+func WithTopicPacing(gap, rateWait time.Duration) Option {
+	return func(s *Summarizer) { s.topicGap, s.rateWait = gap, rateWait }
+}
+
 // WithClock overrides the time source (tests).
 func WithClock(now func() time.Time) Option { return func(s *Summarizer) { s.now = now } }
 
@@ -75,6 +89,9 @@ func New(repo store.Repository, engine *blocks.Engine, opts ...Option) *Summariz
 		log:          slog.Default(),
 		now:          time.Now,
 		pollInterval: time.Minute,
+		topicWake:    make(chan struct{}, 1),
+		topicGap:     defaultTopicGap,
+		rateWait:     defaultRateWait,
 	}
 	for _, o := range opts {
 		o(s)
@@ -327,6 +344,9 @@ func (s *Summarizer) postChat(ctx context.Context, cfg protocol.LLMConfig, syste
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return "", chatResponse{}, fmt.Errorf("summarizer: read response: %w", err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return "", chatResponse{}, fmt.Errorf("%w: %s", errRateLimited, truncate(strings.TrimSpace(string(raw)), 200))
 	}
 	if resp.StatusCode/100 != 2 {
 		return "", chatResponse{}, fmt.Errorf("summarizer: http %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 200))

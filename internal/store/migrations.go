@@ -155,4 +155,34 @@ SELECT collector_id, agent, thread_id, source_event_id,
 	input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, 0
 FROM usage_events WHERE agent = 'hermes';
 `,
+	// v7: LLM topic analysis of first requests. Everything here is derived and
+	// can be dropped: labels are rebuilt from sessions, topics from labels.
+	`
+CREATE TABLE IF NOT EXISTS request_labels (
+	req_key    TEXT PRIMARY KEY,
+	area       TEXT NOT NULL DEFAULT '',
+	kind       TEXT NOT NULL DEFAULT '',
+	mood       TEXT NOT NULL DEFAULT '',
+	label      TEXT NOT NULL DEFAULT '',
+	model      TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS topic_groups (
+	area   TEXT NOT NULL,
+	topic  TEXT NOT NULL,
+	detail TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (area, topic)
+);
+CREATE TABLE IF NOT EXISTS topic_members (
+	area  TEXT NOT NULL,
+	label TEXT NOT NULL,
+	topic TEXT NOT NULL,
+	PRIMARY KEY (area, label)
+);
+CREATE TABLE IF NOT EXISTS insight_stories (
+	cache_key  TEXT PRIMARY KEY,
+	body       TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+`,
 }

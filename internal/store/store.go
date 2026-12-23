@@ -158,6 +158,15 @@ type Repository interface {
 	AddLLMUsage(ctx context.Context, kind, model string, promptTokens, completionTokens int, now int64) error
 	LLMUsageTotals(ctx context.Context) (protocol.LLMUsageStats, error)
 
+	// LLM topic analysis (see topics.go)
+	ListRequestLabels(ctx context.Context) ([]RequestLabel, error)
+	UpsertRequestLabels(ctx context.Context, labels []RequestLabel) error
+	ListTopics(ctx context.Context) ([]TopicGroup, []TopicMember, error)
+	SaveTopics(ctx context.Context, groups []TopicGroup, members []TopicMember) error
+	ResetTopics(ctx context.Context) error
+	GetInsightStory(ctx context.Context, key string) (string, error)
+	SaveInsightStory(ctx context.Context, key, body string, now int64) error
+
 	// Settings
 	GetSettings(ctx context.Context) (protocol.ServerSettings, error)
 	SaveSettings(ctx context.Context, s protocol.ServerSettings) error

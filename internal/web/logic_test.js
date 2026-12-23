@@ -32,6 +32,7 @@ const context = {
   String,
   Number,
   isFinite,
+  URLSearchParams,
   __AGENTLOG_TEST__: true
 };
 context.window = context;
@@ -142,5 +143,103 @@ api.setActiveDays({ '2026-12-01': {}, '2026-12-05': {}, '2026-12-20': {} });
 assert(api.nearestActiveDay('2026-12-10', -1) === '2026-12-05', 'previous active day');
 assert(api.nearestActiveDay('2026-12-10', 1) === '2026-12-20', 'next active day');
 assert(api.nearestActiveDay('2026-12-01', -1) === '', 'no earlier day');
+
+// Keyword map: tiles fill the box, never overlap, area ∝ count, deterministic.
+function checkTiles(tiles, box, name) {
+  const eps = 1e-6;
+  tiles.forEach(function (t, i) {
+    assert(t.w > 0 && t.h > 0 && [t.x, t.y, t.w, t.h].every(isFinite), name + ': bad tile ' + JSON.stringify(t));
+    assert(t.x >= box.x - eps && t.y >= box.y - eps && t.x + t.w <= box.x + box.w + eps && t.y + t.h <= box.y + box.h + eps, name + ': out of bounds ' + t.key);
+    for (let j = 0; j < i; j++) {
+      const o = tiles[j];
+      const ox = Math.min(t.x + t.w, o.x + o.w) - Math.max(t.x, o.x), oy = Math.min(t.y + t.h, o.y + o.h) - Math.max(t.y, o.y);
+      assert(ox <= eps || oy <= eps, name + ': overlap ' + o.key + '/' + t.key);
+    }
+  });
+}
+function checkPack(items, w, hgt, name) {
+  const out = api.packTiles(items, 10, 20, w, hgt);
+  const shown = items.filter(function (x) { return x.count > 0; });
+  assert(out.length === shown.length, name + ': placed ' + out.length + ' of ' + shown.length);
+  checkTiles(out, { x: 10, y: 20, w: w, h: hgt }, name);
+  const total = shown.reduce(function (n, x) { return n + x.count; }, 0);
+  out.forEach(function (t, i) {
+    assert(Math.abs(t.w * t.h / (w * hgt) - t.item.count / total) < 1e-6, name + ': area not proportional for ' + t.key);
+    assert(t.rank === i + 1 && (!i || out[i - 1].item.count >= t.item.count), name + ': rank order');
+  });
+  assert(JSON.stringify(api.packTiles(items, 10, 20, w, hgt)) === JSON.stringify(out), name + ': not deterministic');
+  return out;
+}
+assert(api.packTiles([], 0, 0, 400, 300).length === 0, 'empty map');
+assert(api.packTiles([{ key: 'a', count: 3 }], 0, 0, 0, 300).length === 0, 'zero width');
+const one = checkPack([{ key: 'a', count: 7 }], 400, 300, 'one');
+assert(Math.abs(one[0].w - 400) < 1e-6 && Math.abs(one[0].h - 300) < 1e-6, 'single tile fills the box');
+checkPack([{ key: 'a', count: 5 }, { key: 'b', count: 5 }, { key: 'c', count: 5 }, { key: 'd', count: 5 }], 400, 300, 'equal');
+const shuffled = checkPack([{ key: 's', count: 1 }, { key: 'b', count: 40 }, { key: 'm', count: 9 }, { key: 'z', count: 0 }], 360, 342, 'unsorted+zero');
+assert(shuffled[0].key === 'b' && shuffled.length === 3, 'largest first, zero skipped');
+const eighty = [];
+for (let i = 0; i < 80; i++) eighty.push({ key: 'w' + i, count: Math.max(1, Math.round(120 / (i + 1))) });
+checkPack(eighty, 820, 540, 'eighty');
+const phone = checkPack(eighty.slice(0, 24), 358, 340, 'mobile');
+assert(phone.every(function (t) { return Math.max(t.w / t.h, t.h / t.w) < 6; }), 'no sliver tiles');
+
+// Sections: one scale across the whole map, title strips kept free.
+[[1, 358, 900], [2, 700, 560], [3, 1100, 700], [3, 1100, 520]].forEach(function (c) {
+  const groups = [254, 246, 199, 141, 118, 69, 58, 56, 39, 28, 3].map(function (n, i) { return { key: 'g' + i, count: n }; });
+  const out = api.packSections(groups, c[1], c[2], c[0], 28);
+  assert(out.length === groups.length, 'all sections placed');
+  checkTiles(out.map(function (s) { return { key: s.group.key, x: s.x, y: s.y - 28, w: s.w, h: s.h + 28 }; }), { x: 0, y: 0, w: c[1], h: c[2] }, 'sections ' + c);
+  const k = out[0].w * out[0].h / out[0].group.count;
+  out.forEach(function (s) { assert(Math.abs(s.w * s.h / s.group.count - k) < k * 1e-9, 'one scale for all sections'); });
+});
+assert(api.packSections([], 300, 300, 3, 28).length === 0 && api.packSections([{ key: 'a', count: 2 }], 300, 300, 3, 28).length === 1, 'fewer groups than columns');
+
+// Topics beyond the limit are folded per area, never lost.
+const topics = [];
+for (let i = 0; i < 30; i++) topics.push({ key: 't' + i, area: i % 3 ? 'dev' : 'life', area_label: 'x', count: 40 - i });
+topics.push({ key: 'solo', area: 'study', area_label: 'y', count: 1 }, { key: 'r', area: 'dev', area_label: 'x', count: 90, rest: true }, { key: 'o', area: 'other', area_label: 'z', count: 500, rest: true });
+const sec = api.topicSections(topics, 6);
+const sum = function (l) { return l.reduce(function (n, t) { return n + t.count; }, 0); };
+assert(sum(sec) === sum(topics) && sec.every(function (g) { return sum(g.topics) + sum(g.rest) === g.count; }), 'section totals match');
+assert(sec[sec.length - 1].key === 'other' && sec[0].key === 'dev', 'unclassified last, biggest first');
+assert(sec.every(function (g) { return g.topics.length > 0 && g.rest.length !== 1; }), 'every area shows a topic');
+
+// Labels never claim more room than the tile has.
+const big = api.tileLabel('블로그', '31회', 160, 90);
+assert(big.mode === 'full', 'big tile shows name and count: ' + JSON.stringify(big));
+assert(api.tileLabel('블로그', '31회', 110, 24).mode === 'row', 'flat tile uses one line');
+assert(api.tileLabel('블로그', '31회', 48, 24).mode === 'name', 'small tile name only');
+assert(api.tileLabel('블로그', '31회', 14, 12).mode === 'none', 'tiny tile has no text');
+const cut = api.tileLabel('아주아주아주긴한국어단어이름입니다', '3회', 60, 40);
+assert(cut.mode === 'name' && /…$/.test(cut.lines[cut.lines.length - 1]) && cut.lines.every(function (l) { return api.textWidthEm(l) * cut.fs <= 60; }), 'long word broken and cut: ' + JSON.stringify(cut));
+assert(api.tileLabel('Proxmox 가상머신 관리', '35회', 110, 110).lines.length > 1, 'long name wraps at spaces');
+[[60, 40], [90, 30], [120, 90], [300, 200]].forEach(function (b) {
+  const f = api.tileLabel('kubernetes 배포', '12회', b[0], b[1]);
+  if (f.mode === 'none') return;
+  f.lines.forEach(function (l) { assert(api.textWidthEm(l) * f.fs <= b[0], 'label wider than tile ' + b); });
+  assert(f.lines.length * f.fs * 1.2 <= b[1], 'label taller than tile ' + b);
+});
+
+// Plain-language spacing.
+assert(api.gapPhrase({ requests: 1, avg_gap_sec: 0 }) === '한 번만 언급', 'single mention');
+assert(api.gapPhrase({ requests: 4, avg_gap_sec: 3 * 86400 }) === '약 3일마다', 'gap days ' + api.gapPhrase({ requests: 4, avg_gap_sec: 3 * 86400 }));
+assert(api.gapPhrase({ requests: 2, avg_gap_sec: 5 * 3600 }) === '약 5시간마다', 'gap hours');
+assert(api.gapPhrase({ requests: 2, avg_gap_sec: 20 * 60 }) === '약 20분마다', 'gap minutes');
+assert(api.gapPhrase({ requests: 2, avg_gap_sec: 21 * 86400 }) === '약 3주마다', 'gap weeks');
+assert(api.gapPhrase({ requests: 2, avg_gap_sec: 90 * 86400 }) === '약 3개월마다', 'gap months');
+assert(api.longestGapText({ requests: 1, max_gap_sec: 0 }) === '없음', 'no longest gap for one mention');
+assert(api.longestGapText({ requests: 3, max_gap_sec: 10 * 86400 }) === '10일', 'longest gap');
+
+// Keyword panel links round-trip through the URL.
+assert(api.sharePath('analytics', { panel: 'words', days: '30' }) === '/analytics?panel=words&days=30', 'words link ' + api.sharePath('analytics', { panel: 'words', days: '30' }));
+assert(api.sharePath('analytics', { panel: 'words', view: 'tasks', days: 'all', agent: 'codex' }) === '/analytics?panel=words&view=tasks&days=all&agent=codex',
+  'tasks link ' + api.sharePath('analytics', { panel: 'words', view: 'tasks', days: 'all', agent: 'codex' }));
+const back = new URLSearchParams(api.sharePath('analytics', { panel: 'words', view: 'tasks', days: '7', off: '-1', collector: 'abc12345' }).split('?')[1]);
+assert(back.get('panel') === 'words' && back.get('view') === 'tasks' && back.get('days') === '7' && back.get('off') === '-1' && back.get('collector') === 'abc12345', 'URL round trip ' + back.toString());
+assert(api.parseAnalyticsQuery(back).panel === 'words' && api.parseAnalyticsQuery(back).view === 'tasks', 'query parse');
+assert(api.parseAnalyticsQuery(new URLSearchParams('panel=nope&view=x')).panel === 'bi' && api.parseAnalyticsQuery(new URLSearchParams('view=x')).view === 'topics', 'bad query falls back');
+assert(api.analyticsFields({ panel: 'words', view: 'tasks' }).view === 'tasks' && api.analyticsFields({ panel: 'bi', view: 'tasks' }).view === '', 'view only with words');
+assert(api.analyticsFields({ panel: 'words', view: 'topics' }).view === '' && api.analyticsFields({ panel: 'words', view: 'words' }).view === 'words', 'topics is the default view');
+assert(api.analyticsFields({ panel: 'bi', view: 'words' }).panel === '', 'bi panel is the default');
 
 console.log('ui logic ok');

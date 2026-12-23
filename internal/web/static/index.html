@@ -314,10 +314,11 @@
       </section>
 
       <!-- 통계 / BI & LOG -->
-      <section id="view-analytics" class="view" aria-label="통계 / BI &amp; LOG" hidden>
+      <section id="view-analytics" class="view" aria-label="통계" hidden>
         <div class="filter-strip">
           <div class="segmented" role="group" aria-label="분석 패널">
             <button class="analytics-tab" type="button" data-panel="bi" aria-pressed="true">BI 매트릭스</button>
+            <button class="analytics-tab" type="button" data-panel="words" aria-pressed="false">키워드 지도</button>
             <button class="analytics-tab" type="button" data-panel="logs" aria-pressed="false">실시간 서버 LOG</button>
           </div>
           <div class="row wrap gap-sm">
@@ -330,7 +331,7 @@
             </div>
             <select id="metric-collector" class="control mono" aria-label="기기"><option value="">모든 기기</option></select>
             <select id="metric-agent" class="control" aria-label="에이전트"></select>
-            <button class="btn" data-action="open-export-bi" type="button"><span class="icon" aria-hidden="true">download</span>CSV/Excel 추출</button>
+            <button id="metric-export" class="btn" data-action="open-export-bi" type="button"><span class="icon" aria-hidden="true">download</span>CSV/Excel 추출</button>
           </div>
         </div>
 
@@ -405,6 +406,23 @@
               </div>
             </form>
           </section>
+        </div>
+
+        <div id="analytics-words" class="page wide" hidden>
+          <section id="kw-story" class="panel kw-story" aria-label="이 기간의 나" hidden></section>
+          <section class="panel kw-panel" aria-labelledby="kw-title">
+            <div class="row between wrap gap-sm">
+              <h2 id="kw-title" class="title-lg">자주 나온 말</h2>
+              <div id="kw-mode" class="segmented" role="group" aria-label="보기 전환">
+                <button type="button" data-kw="topics" aria-pressed="true">주제</button>
+                <button type="button" data-kw="words" aria-pressed="false">단어</button>
+                <button type="button" data-kw="tasks" aria-pressed="false">작업 종류</button>
+              </div>
+            </div>
+            <p id="kw-note" class="body-sm muted"></p>
+            <div id="kw-body" aria-live="polite"></div>
+          </section>
+          <section id="kw-detail" class="panel kw-detail" aria-label="선택한 항목 자세히" tabindex="-1" hidden></section>
         </div>
 
         <div id="analytics-logs" class="page wide" hidden>

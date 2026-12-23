@@ -290,6 +290,11 @@ func serve(ctx context.Context, cfg appConfig, log *slog.Logger, buffers ...*ser
 			log.Error("summarizer stopped", "err", err)
 		}
 	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = sum.RunTopics(runCtx) // nil: it only stops with runCtx
+	}()
 
 	log.Info("agentlog-server starting", "version", version, "commit", commit,
 		"listen", cfg.ListenAddr, "db", cfg.dbPath(), "auth_mode", cfg.AuthMode,
