@@ -141,7 +141,7 @@ func (sv *service) keywordsJSON(ctx context.Context, p blocksParams, days string
 		}
 		return v.(*jsonBody), nil
 	}
-	key := fmt.Sprintf("keywords|%q|%d|%d|%t|%q|%q|%d|%t|%t", q.st.Timezone, q.from, q.to, q.all, q.collector, q.agent, version, working, llm)
+	key := fmt.Sprintf("keywords2|%q|%d|%d|%t|%q|%q|%d|%t|%t", q.st.Timezone, q.from, q.to, q.all, q.collector, q.agent, version, working, llm)
 	v, err := sv.cached(key, cacheTTLRead, compute)
 	if err != nil {
 		return nil, err

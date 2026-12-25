@@ -142,6 +142,7 @@ type Insights struct {
 	Weekdays [7]int   `json:"weekdays"` // Sunday first
 	Rising   []string `json:"rising"`   // topic keys busier in the last quarter of the range
 	Paused   []string `json:"paused"`   // topic keys untouched in the last quarter
+	Mbti     *Mbti    `json:"mbti,omitempty"`
 }
 
 type topicAcc struct {
@@ -159,10 +160,11 @@ type insightAcc struct {
 	areas  map[string]int
 	moods  map[string]int
 	last   int64 // latest counted request
+	mbti   *mbtiAcc
 }
 
 func newInsightAcc(opt Options, loc *time.Location) *insightAcc {
-	return &insightAcc{opt: opt, loc: loc, topics: map[string]*topicAcc{}, areas: map[string]int{}, moods: map[string]int{}}
+	return &insightAcc{opt: opt, loc: loc, topics: map[string]*topicAcc{}, areas: map[string]int{}, moods: map[string]int{}, mbti: newMbtiAcc(opt)}
 }
 
 func (x *insightAcc) add(p *prepared, ex Example, lb Label, labelled bool, kind string, toks []token) {
@@ -170,6 +172,7 @@ func (x *insightAcc) add(p *prepared, ex Example, lb Label, labelled bool, kind 
 	x.out.Hours[at.Hour()]++
 	x.out.Weekdays[int(at.Weekday())]++
 	x.last = max(x.last, p.TS)
+	x.mbti.add(p, kind, x.loc)
 	if !labelled {
 		return
 	}
@@ -220,6 +223,7 @@ func (x *insightAcc) result(wordLabels map[string]string) Insights {
 		out.Topics[i], out.Topics[j] = out.Topics[j], out.Topics[i]
 	})
 	x.movement(&out)
+	out.Mbti = x.mbti.result(x.opt)
 	return out
 }
 

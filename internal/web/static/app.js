@@ -1367,7 +1367,7 @@
     if (back && back.isConnected) back.focus();
   }
   function trapFocus(e) {
-    var open = ['login-modal', 'export-modal', 'block-modal', 'drawer'].map(function (id) { return $('#' + id); }).filter(function (el) { return !el.hidden; })[0];
+    var open = ['login-modal', 'export-modal', 'block-modal', 'drawer', 'mbti-modal'].map(function (id) { return $('#' + id); }).filter(function (el) { return !el.hidden; })[0];
     if (!open) return;
     var items = $all('button, input, select, textarea, [href], [tabindex="0"]', open).filter(function (el) { return !el.disabled && el.offsetParent !== null; });
     if (!items.length) return;
@@ -3111,6 +3111,30 @@
     $('#kw-title').textContent = { topics: '무슨 일을 많이 했나', words: '자주 쓴 단어', tasks: '자주 시킨 일' }[state.kwView];
   }
 
+  // ---- MBTI card: a light reading of usage habits, not a psychological test
+  var MBTI_AXES = {
+    EI: { title: '에너지 방향', leftName: '밖으로 넓게', rightName: '안으로 깊게',
+      leftDesc: '여러 분야와 도구를 오가며 에너지를 얻어요.', rightDesc: '한 우물을 깊이 파고들 때 몰입이 잘 돼요.' },
+    SN: { title: '정보를 보는 눈', leftName: '손에 잡히게', rightName: '큰 그림으로',
+      leftDesc: '파일, 오류, 설치처럼 눈앞의 구체적인 것부터 봐요.', rightDesc: '원리와 아이디어, 새로운 가능성부터 떠올려요.' },
+    TF: { title: '판단 기준', leftName: '효율·검증', rightName: '사람·취향',
+      leftDesc: '맞는지, 빠른지, 확실한지 따져서 결정해요.', rightDesc: '누구를 위한 일인지, 어떤 느낌인지 먼저 챙겨요.' },
+    JP: { title: '일하는 리듬', leftName: '계획대로', rightName: '흐름대로',
+      leftDesc: '순서와 마무리를 챙기고, 꾸준한 리듬을 좋아해요.', rightDesc: '즉흥적으로 시작하고, 이것저것 유연하게 바꿔요.' }
+  };
+  function mbtiSplit(axis) {
+    var l = Number(axis && axis.left_pct);
+    if (!isFinite(l)) l = 50;
+    l = Math.max(0, Math.min(100, Math.round(l)));
+    return [l, 100 - l];
+  }
+  function mbtiClose(split) {
+    return Math.abs(split[0] - 50) <= 3;
+  }
+  function mbtiFacts(text) {
+    return String(text == null ? '' : text).split(' · ').map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+
   // ---- story card: AI portrait, daily rhythm, tone, moving topics
   function loadStory(d, params, seq, fresh) {
     var box = $('#kw-story');
@@ -3171,8 +3195,9 @@
         })),
         h('div', { class: 'kw-hour-axis mono muted', 'aria-hidden': 'true' }, ['0', '6', '12', '18', '24시'].map(function (t) { return h('span', null, t); }))) : null;
     if (rhythm) text.appendChild(rhythm);
+    var mbti = d.mbti && d.mbti.code && asArray(d.mbti.axes).length === 4 ? d.mbti : null;
     var side = h('div', { class: 'kw-story-side' },
-      moving('요즘 뜨는 주제', d.rising), moving('한동안 멈춘 주제', d.paused),
+      moving('요즘 뜨는 주제', d.rising), mbti ? mbtiCard(mbti) : null, moving('한동안 멈춘 주제', d.paused),
       moodSum ? h('div', null,
         h('h4', { class: 'body-sm muted' }, '요청할 때 말투'),
         h('div', { class: 'kw-moods', 'aria-hidden': 'true' }, moods.map(function (m) { return h('i', { class: 'kw-m-' + m.key, style: { flex: String(m.count) } }); })),
@@ -3180,6 +3205,89 @@
     box.appendChild(text);
     box.appendChild(side);
   }
+  function mbtiMiniRow(a) {
+    var sp = mbtiSplit(a), leftWin = a.winner === a.left;
+    return h('div', { class: 'mbti-mini-row', title: a.left + ' ' + sp[0] + '% · ' + a.right + ' ' + sp[1] + '%' },
+      h('span', { class: 'mbti-mini-letter' + (leftWin ? ' is-win' : '') }, a.left),
+      h('span', { class: 'mbti-mini-bar', 'aria-hidden': 'true' },
+        h('span', { class: 'mbti-mini-fill ' + (leftWin ? 'is-win' : 'is-lose'), style: { width: sp[0] + '%' } }),
+        h('span', { class: 'mbti-mini-fill ' + (!leftWin ? 'is-win' : 'is-lose'), style: { width: sp[1] + '%' } })),
+      h('span', { class: 'mbti-mini-letter' + (!leftWin ? ' is-win' : '') }, a.right));
+  }
+  function mbtiCard(m) {
+    return h('button', { class: 'mbti-card', type: 'button', 'aria-haspopup': 'dialog',
+        'aria-label': 'AI 사용 MBTI 결과 보기: ' + m.code + ' ' + m.name, onclick: openMbti },
+      h('span', { class: 'mbti-card-head' },
+        h('span', { class: 'mbti-kicker' }, 'AI 사용 MBTI'),
+        h('span', { class: 'mbti-arrow', 'aria-hidden': 'true' }, '결과 보기 →')),
+      h('span', { class: 'mbti-card-main' },
+        h('span', { class: 'mbti-card-code' }, m.code),
+        h('span', { class: 'mbti-card-title' },
+          h('strong', null, m.name),
+          h('span', { class: 'body-sm muted' }, m.line))),
+      h('span', { class: 'mbti-mini' }, asArray(m.axes).map(mbtiMiniRow)));
+  }
+  function openMbti() {
+    var m = state.kwData && state.kwData.mbti;
+    if (!m || !m.code || asArray(m.axes).length !== 4) return;
+    renderMbtiModal(m);
+    openOverlay('mbti-modal');
+    var close = $('#mbti-modal .ghost-btn');
+    if (close) close.focus();
+  }
+  function renderMbtiModal(m) {
+    var body = clear($('#mbti-body'));
+    var axes = asArray(m.axes);
+    var hero = h('div', { class: 'mbti-hero' },
+      h('div', { class: 'mbti-code-big', 'aria-hidden': 'true' }, m.code),
+      h('div', { class: 'mbti-hero-text' },
+        h('h3', { class: 'mbti-name' }, m.name),
+        h('p', { class: 'mbti-line' }, m.line),
+        h('span', { class: 'body-sm muted' }, '이 기간 첫 요청 ' + fmtNum(m.based_on) + '개 기준')));
+
+    var chart = h('div', { class: 'mbti-chart', role: 'group', 'aria-label': '네 가지 선호 그래프' }, axes.map(function (a) {
+      var info = MBTI_AXES[a.key] || {};
+      var sp = mbtiSplit(a), leftWin = a.winner === a.left;
+      return h('div', { class: 'mbti-axis' },
+        h('div', { class: 'mbti-axis-head' },
+          h('span', { class: 'mbti-pole' + (leftWin ? ' is-win' : '') },
+            h('b', null, a.left),
+            h('span', { class: 'mbti-pole-name' }, info.leftName || ''),
+            h('span', { class: 'mbti-pct mono' }, sp[0] + '%')),
+          h('span', { class: 'mbti-dim body-sm muted' }, (info.title || a.title || '') + (mbtiClose(sp) ? ' · 거의 반반' : '')),
+          h('span', { class: 'mbti-pole is-right' + (!leftWin ? ' is-win' : '') },
+            h('span', { class: 'mbti-pct mono' }, sp[1] + '%'),
+            h('span', { class: 'mbti-pole-name' }, info.rightName || ''),
+            h('b', null, a.right))),
+        h('div', { class: 'mbti-bar', role: 'img', 'aria-label': a.left + ' ' + sp[0] + '%, ' + a.right + ' ' + sp[1] + '%' },
+          h('span', { class: 'mbti-bar-fill is-left' + (leftWin ? ' is-win' : ''), style: { width: sp[0] + '%' } }),
+          h('span', { class: 'mbti-bar-fill is-right' + (!leftWin ? ' is-win' : ''), style: { width: sp[1] + '%' } }),
+          h('span', { class: 'mbti-bar-mid', 'aria-hidden': 'true' })));
+    }));
+
+    var evidence = h('div', { class: 'mbti-ev-grid' }, axes.map(function (a) {
+      var info = MBTI_AXES[a.key] || {}, leftWin = a.winner === a.left;
+      var facts = mbtiFacts(a.evidence).map(function (f) { return h('span', { class: 'mbti-fact' }, f); });
+      return h('article', { class: 'mbti-ev' },
+        h('div', { class: 'mbti-ev-head' },
+          h('span', { class: 'mbti-badge' }, a.winner),
+          h('div', null,
+            h('strong', null, leftWin ? info.leftName : info.rightName),
+            h('span', { class: 'body-sm muted' }, info.title || a.title || ''))),
+        h('p', { class: 'mbti-ev-desc' }, leftWin ? info.leftDesc : info.rightDesc),
+        facts.length ? h('div', { class: 'mbti-facts' }, facts) : null,
+        a.hint ? h('p', { class: 'mbti-hint' }, a.hint) : null);
+    }));
+
+    body.appendChild(hero);
+    body.appendChild(h('section', { class: 'mbti-section', 'aria-label': '네 가지 선호' },
+      h('h3', { class: 'mbti-section-title' }, '네 가지 선호'), chart));
+    body.appendChild(h('section', { class: 'mbti-section', 'aria-label': '이렇게 본 이유' },
+      h('h3', { class: 'mbti-section-title' }, '왜 이렇게 봤나요'), evidence));
+    body.appendChild(h('p', { class: 'mbti-note body-sm muted' },
+      '심리 검사가 아니라, 이 기간의 AI 사용 기록으로 본 재미용 결과예요.'));
+  }
+
   function openTopic(key) {
     if (state.kwView !== 'topics' || state.kwArea) setKwView('topics');
     if (state.kwSel !== key) selectKeyword(key);
@@ -3950,7 +4058,7 @@
     window.addEventListener('popstate', function () {
       // Back/Forward restore the period, view and filters stored in the URL.
       try { state.pendingQuery = new URLSearchParams(location.search); } catch (e) { state.pendingQuery = null; }
-      closeOverlay('block-modal'); closeOverlay('drawer'); closeOverlay('export-modal');
+      closeOverlay('block-modal'); closeOverlay('drawer'); closeOverlay('export-modal'); closeOverlay('mbti-modal');
       setTab(tabFromLocation(), false);
     });
     $('#mobile-menu').addEventListener('click', openSidebar);
@@ -3981,7 +4089,7 @@
       $all('details.menu[open]').forEach(function (d) { if (a || !d.contains(e.target)) d.open = false; });
     });
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') { closeSearch(); closeOverlay('export-modal'); closeOverlay('block-modal'); closeOverlay('drawer'); closeSidebar(); }
+      if (e.key === 'Escape') { closeSearch(); closeOverlay('mbti-modal'); closeOverlay('export-modal'); closeOverlay('block-modal'); closeOverlay('drawer'); closeSidebar(); }
       else if (e.key === 'Tab') trapFocus(e);
       else if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.code === 'KeyL' || String(e.key).toLowerCase() === 'l')) { e.preventDefault(); toggleTheme(); }
       else shortcut(e);
@@ -4461,7 +4569,10 @@
       longestGapText: longestGapText,
       durationText: durationText,
       analyticsFields: analyticsFields,
-      parseAnalyticsQuery: parseAnalyticsQuery
+      parseAnalyticsQuery: parseAnalyticsQuery,
+      mbtiSplit: mbtiSplit,
+      mbtiClose: mbtiClose,
+      mbtiFacts: mbtiFacts
     };
   }
 })();

@@ -625,6 +625,18 @@
     </form>
   </div>
 
+  <!-- AI 사용 MBTI 결과 -->
+  <div id="mbti-modal" class="modal" hidden>
+    <div class="backdrop" data-close="mbti-modal"></div>
+    <div class="modal-panel mbti-panel" role="dialog" aria-modal="true" aria-labelledby="mbti-modal-title">
+      <header class="row between">
+        <h2 id="mbti-modal-title" class="title-lg">AI 사용 MBTI</h2>
+        <button class="ghost-btn" data-close="mbti-modal" type="button" aria-label="닫기"><span class="icon" aria-hidden="true">close</span></button>
+      </header>
+      <div id="mbti-body" class="mbti-body"></div>
+    </div>
+  </div>
+
   <!-- 로그인 모달 -->
   <div id="login-modal" class="modal modal-login" hidden>
     <div class="backdrop"></div>

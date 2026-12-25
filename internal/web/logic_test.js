@@ -244,4 +244,16 @@ assert(api.analyticsFields({ panel: 'words', view: 'tasks' }).view === 'tasks' &
 assert(api.analyticsFields({ panel: 'words', view: 'topics' }).view === '' && api.analyticsFields({ panel: 'words', view: 'words' }).view === 'words', 'topics is the default view');
 assert(api.analyticsFields({ panel: 'bi', view: 'words' }).panel === '', 'bi panel is the default');
 
+// MBTI chart values are clamped and always add up to 100.
+const mbtiSplit = api.mbtiSplit({ left_pct: 62 });
+assert(mbtiSplit[0] === 62 && mbtiSplit[1] === 38, 'MBTI split: ' + JSON.stringify(mbtiSplit));
+assert(api.mbtiSplit({ left_pct: 140 }).join(',') === '100,0', 'MBTI split clamps high');
+assert(api.mbtiSplit({ left_pct: -3 }).join(',') === '0,100', 'MBTI split clamps low');
+assert(api.mbtiSplit({}).join(',') === '50,50', 'MBTI split falls back to half');
+assert(api.mbtiSplit({ left_pct: 'abc' }).join(',') === '50,50', 'MBTI split ignores junk');
+assert(api.mbtiClose([50, 50]) && api.mbtiClose([47, 53]) && !api.mbtiClose([54, 46]), 'MBTI near tie');
+const mbtiFacts = api.mbtiFacts('직접 실행형 작업 12회 · 탐색·설계형 작업 8회');
+assert(mbtiFacts.length === 2 && mbtiFacts[1] === '탐색·설계형 작업 8회', 'MBTI facts keep inner dot: ' + JSON.stringify(mbtiFacts));
+assert(api.mbtiFacts('').length === 0 && api.mbtiFacts(null).length === 0, 'MBTI facts empty');
+
 console.log('ui logic ok');
